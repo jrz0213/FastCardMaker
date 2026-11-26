@@ -67,6 +67,7 @@ def browser_menu():
         """
         # main menu
         menu = browser.form.menubar.addMenu("FastCM")
+        menu.setStyleSheet('QMenu::separator { height: 1px; background: palette(mid); margin: 5px 8px; }')
 
         # menu gen
         def init_fastcm_menu():
@@ -85,9 +86,17 @@ def browser_menu():
             action = QAction(tr('全类型查询'), browser)
             action.triggered.connect(lambda: show_type_query(browser))
             menu.addAction(action)
-            menu.addSeparator()
             from .gui.deck_creator import show_deck_creator
             menu.addAction(tr('AI 批量制卡'), show_deck_creator)
+            menu.addSeparator()
+            # Background tasks
+            from .gui.task_progress import TaskMenuAction
+            menu.addAction(TaskMenuAction(menu))
+            from .gui.result_recovery import show_recovery
+            from .translations import text as tr
+            recovery = QAction(tr('恢复未写入结果'), menu)
+            recovery.triggered.connect(lambda: show_recovery(browser))
+            menu.addAction(recovery)
             menu.addSeparator()
             # Options
             action = QAction(_('OPTIONS'), browser)
@@ -103,16 +112,7 @@ def browser_menu():
             action.triggered.connect(_show_options)
             menu.addAction(action)
 
-            # Default configs
-            from .gui.task_progress import TaskMenuAction
-            menu.addAction(TaskMenuAction(menu))
-            from .gui.result_recovery import show_recovery
-            from .translations import text as tr
-            recovery = QAction(tr('恢复未写入结果'), menu)
-            recovery.triggered.connect(lambda: show_recovery(browser))
-            menu.addAction(recovery)
-            menu.addSeparator()
-            b = False
+            # Saved configurations
             for m in sorted(
                     browser.mw.col.models.all(), key=itemgetter("name")):
                 conf = config.get_maps(m['id'])
@@ -129,9 +129,6 @@ def browser_menu():
                             _('CONFIG_INDEX') % (i + 1) if isinstance(
                                 maps, list) else maps['name'],
                             lambda mid=m['id'], i=i: set_options_def(mid, i))
-                    b = True
-            if b:
-                menu.addSeparator()
 
             # # check update
             # action = QAction(_('CHECK_UPDATE'), browser)
@@ -214,12 +211,11 @@ def config_menu():
     from .gui.task_progress import TaskMenuAction
     from .translations import text as tr
     menu = mw.menuBar().addMenu('FastCM')
+    menu.setStyleSheet('QMenu::separator { height: 1px; background: palette(mid); margin: 5px 8px; }')
     menu.addAction(tr('全类型查询'), lambda: show_type_query())
-    menu.addSeparator()
     from .gui.deck_creator import show_deck_creator
     menu.addAction(tr('AI 批量制卡'), show_deck_creator)
     menu.addSeparator()
-    menu.addAction(_('OPTIONS'), lambda: show_options())
     class MainProgressAction(TaskMenuAction):
         @pyqtSlot()
         def refresh(self):
@@ -233,7 +229,10 @@ def config_menu():
                 super().open_progress()
     progress = MainProgressAction(menu)
     menu.addAction(progress)
+    from .gui.result_recovery import show_recovery
+    menu.addAction(tr('恢复未写入结果'), lambda: show_recovery(mw))
     menu.addSeparator()
+    menu.addAction(_('OPTIONS'), lambda: show_options())
     menu.addAction(_('ABOUT'), lambda: show_about_dialog(mw))
 
 

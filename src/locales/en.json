@@ -943,5 +943,7 @@
   "笔记与牌组": "Note type and deck",
   "内容填入与执行": "Destination fields and execution",
   "填入字段不重复查询；灰色行本次不执行。此处修改仅用于本次制卡。": "Destination fields are not queried again. Gray rows are skipped. Changes apply only to this run.",
-  "共 %s 条笔记": "%s notes"
+  "共 %s 条笔记": "%s notes",
+  "发送材料后，可预览笔记并选择保存位置。": "After sending your material, preview the notes and choose where to save them.",
+  "点击“生成预览”，核对每篇笔记的字段内容。": "Generate a preview to review the fields in each note."
 }

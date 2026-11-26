@@ -39,7 +39,7 @@ def capabilities(profile):
                 tr('该 Claude 模型不能关闭思考；Chat 兼容接口使用模型默认思考与温度。'))
     elif provider == 'openai' and model.startswith('gpt-6'):
         values = ('', 'none', 'low', 'medium', 'high', 'xhigh', 'max')
-        if model.startswith(('gpt-6.1-sol', 'gpt-6-astra')):
+        if model.startswith(('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra')):
             values = tuple(value for value in values if value != 'none')
             hint += tr(' 该模型不能关闭思考，请选择 low 或更高强度。')
         temperature_visible = effort == 'none' and 'none' in values

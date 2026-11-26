@@ -53,19 +53,26 @@ def build_options_layout(self, s):
 
     top_layout.addWidget(model_label)
     top_layout.addWidget(self.model_combo)
-    top_layout.addWidget(QLabel(tr('字段配置')))
+    configuration_label = QLabel(tr('字段配置'))
+    top_layout.addWidget(configuration_label)
     self.configuration_combo = QComboBox()
-    self.configuration_combo.setMinimumWidth(160)
+    self.configuration_combo.setMinimumWidth(140)
+    self.configuration_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    self.configuration_combo.setMinimumContentsLength(12)
+    model_label.setBuddy(self.model_combo)
+    configuration_label.setBuddy(self.configuration_combo)
     self.configuration_combo.currentIndexChanged.connect(self.select_configuration)
     top_layout.addWidget(self.configuration_combo, 1)
     self.configuration_star = QToolButton()
     self.configuration_star.setCheckable(True)
     self.configuration_star.setToolTip(tr('设为当前笔记类型的默认配置'))
+    self.configuration_star.setAccessibleName(self.configuration_star.toolTip())
     self.configuration_star.clicked.connect(self.set_default_configuration)
     top_layout.addWidget(self.configuration_star)
     more = QToolButton()
-    more.setText('⋯')
+    more.setText(tr('配置操作'))
     more.setToolTip(tr('配置操作'))
+    more.setAccessibleName(more.toolTip())
     more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
     menu = QMenu(more)
     menu.addAction(tr('新增配置'), lambda: self.addTab())
@@ -78,7 +85,6 @@ def build_options_layout(self, s):
     self.auto_configuration_action.triggered.connect(self.use_selected_for_automatic)
     more.setMenu(menu)
     top_layout.addWidget(more)
-    top_layout.addStretch()
 
     top_btn_style = """
             QPushButton {
@@ -88,6 +94,7 @@ def build_options_layout(self, s):
                 border: 1px solid rgba(128, 128, 128, 0.3);
             }
             QPushButton:hover { background-color: rgba(128, 128, 128, 0.15); }
+            QPushButton:focus { border-color: palette(highlight); }
         """
 
     dm_btn = QPushButton(tr('词典管理'))

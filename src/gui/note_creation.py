@@ -25,9 +25,14 @@ class NoteCreationDialog(QDialog):
             QDialog#noteCreationDialog QTabWidget::pane { border: 1px solid palette(mid); border-radius: 5px; }
             QDialog#noteCreationDialog QTabBar::tab { padding: 7px 18px; }
             QDialog#noteCreationDialog QPushButton { padding: 6px 16px; }
+            QDialog#noteCreationDialog QPushButton:default:enabled {
+                background: palette(highlight); color: palette(highlighted-text);
+                border: 2px solid palette(highlight); border-radius: 5px;
+            }
+            QDialog#noteCreationDialog QPushButton:default:focus { border-color: palette(text); }
         ''')
         self.main_layout = QVBoxLayout(self)
-        self.main_layout.setContentsMargins(12, 10, 12, 12)
+        self.main_layout.setContentsMargins(16, 14, 16, 14)
         self.main_layout.setSpacing(6)
         header_panel = QWidget()
         header = QGridLayout(header_panel)
@@ -193,7 +198,14 @@ class NoteCreationDialog(QDialog):
         self.preview.setColumnWidth(0, 240)
         self.preview.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.preview.setStyleSheet('QTreeWidget::item { padding: 7px 10px; }')
-        self.tabs.addTab(self.preview, tr('笔记预览'))
+        self.preview_pages = QStackedWidget()
+        empty = QLabel(tr('点击“生成预览”，核对每篇笔记的字段内容。'))
+        empty.setWordWrap(True)
+        empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty.setMargin(16)
+        self.preview_pages.addWidget(empty)
+        self.preview_pages.addWidget(self.preview)
+        self.tabs.addTab(self.preview_pages, tr('笔记预览'))
         self.rows = []
         self.row_views = []
         choices = profile_choices()
@@ -266,7 +278,7 @@ class NoteCreationDialog(QDialog):
             button.setMinimumHeight(34)
             button.setMinimumWidth(110)
             buttons.addWidget(button)
-        self.add.setDefault(True)
+        self.generate.setDefault(True)
         layout.addLayout(buttons)
         self.generate.clicked.connect(self.make_preview)
         self.add.clicked.connect(self.add_notes)
@@ -277,6 +289,8 @@ class NoteCreationDialog(QDialog):
         self.notes = None
         self.add.setEnabled(False)
         self.preview.clear()
+        self.preview_pages.setCurrentIndex(0)
+        self.generate.setDefault(True)
 
     def refresh_locks(self, *_):
         if not hasattr(self, 'rows'):
@@ -391,8 +405,10 @@ class NoteCreationDialog(QDialog):
                 for name in self.fields:
                     QTreeWidgetItem(root, [name, note[name]])
             self.preview.expandAll()
+            self.preview_pages.setCurrentWidget(self.preview)
             self.tabs.setCurrentIndex(1)
             self.add.setEnabled(True)
+            self.add.setDefault(True)
             self.owner.field_positions[str(self.model['id'])] = {'title': source, 'content': content}
             self.owner.save_draft()
         finally:

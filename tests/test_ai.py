@@ -762,9 +762,10 @@ class AITests(unittest.TestCase):
         maps = [{'word_checked': True}, {'fld_ord': 1, 'dict_unique': 'ai:first'},
                 {'fld_ord': 2, 'dict_unique': 'ai:second', 'ignore': True}]
         validate('Explain {{Word}}', maps, names)
-        for template in ('{{Meaning}}', '{{ Example }}', '{{Word}} {{Meaning}}'):
-            with self.assertRaisesRegex(ValueError, 'AI 输出字段'):
-                validate(template, maps, names)
+        with self.load('i18n').use_language('zh-CN'):
+            for template in ('{{Meaning}}', '{{ Example }}', '{{Word}} {{Meaning}}'):
+                with self.assertRaisesRegex(ValueError, 'AI 输出字段'):
+                    validate(template, maps, names)
 
     def test_old_ai_mapping_reference_is_blocked_before_request(self):
         common = self.query_module()

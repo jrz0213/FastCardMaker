@@ -42,7 +42,7 @@ def read_bundle(path=None):
             validate_settings(settings)
             scripts = {e.filename[len('scripts/'):]: {'source': archive.read(e).decode('utf-8')}
                        for e in entries if e.filename.startswith('scripts/')}
-            from ..service.script_library import validate
+            from .script_validation import validate
             validate(scripts)
             return {'settings': settings, 'scripts': scripts,
                     'initialized': bool(manifest.get('scripts_initialized', bool(scripts)))}
@@ -66,7 +66,7 @@ def write_bundle(path=None, settings=None, scripts=None):
             previous['settings'] = portable(scrub(validate_settings(deepcopy(settings)), catalogue))
         previous['settings'].pop('credential_backup', None)
         if scripts is not None:
-            from ..service.script_library import validate
+            from .script_validation import validate
             validate(scripts)
             previous['scripts'] = deepcopy(scripts)
             previous['initialized'] = True

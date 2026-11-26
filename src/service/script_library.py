@@ -1,10 +1,10 @@
 """Portable script snapshots stored with shared settings, not machine paths."""
-import ast
 from copy import deepcopy
 from pathlib import Path
 import re
 import tokenize
 
+from ..utils.script_validation import validate
 from .dictionary_binding import portable_source, source_binding
 
 
@@ -41,18 +41,6 @@ def snapshot(directory):
             raise ValueError('Dictionary script is too large')
         result[path.name] = {'source': portable_source(source)}
     return result
-
-
-def validate(library):
-    if not isinstance(library, dict) or len(library) > 1024:
-        raise ValueError('Invalid script library')
-    for name, item in library.items():
-        if not re.fullmatch(r'[\w -]+\.py', name) or name == '__init__.py':
-            raise ValueError('Invalid dictionary script name')
-        source = item.get('source') if isinstance(item, dict) else None
-        if not isinstance(source, str) or len(source) > 500000:
-            raise ValueError('Invalid dictionary script')
-        ast.parse(source)
 
 
 def publish(directory, javascript=None, dict_path=None):

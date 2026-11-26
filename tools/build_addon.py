@@ -25,7 +25,7 @@ def build(destination):
             ast.parse(path.read_text(encoding='utf-8-sig'), filename=relative)
         entries.append((name.as_posix(), path.read_bytes()))
     names = {name for name, _ in entries}
-    required = {'__init__.py', 'gui/deck_creator.py', 'gui/note_creation.py', 'service/ai_support/streaming.py', 'locales/en.json', 'locales/ja.json'}
+    required = {'utils/script_validation.py', '__init__.py', 'gui/deck_creator.py', 'gui/note_creation.py', 'service/ai_support/streaming.py', 'locales/en.json', 'locales/ja.json'}
     if not required <= names:
         raise ValueError('Required modules missing: ' + repr(sorted(required - names)))
     if 'manifest.json' not in names:

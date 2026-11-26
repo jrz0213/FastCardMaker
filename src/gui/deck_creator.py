@@ -22,6 +22,37 @@ from ..utils.media import profile_token
 from ..utils.markdown import markdown_to_html
 
 
+class ChatText(QTextBrowser):
+    def __init__(self, height_limit):
+        super().__init__()
+        self.height_limit = height_limit
+        self.setFixedHeight(26)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setOpenExternalLinks(False)
+        self.setStyleSheet('QTextBrowser { border: none; background: transparent; padding: 0; }')
+        self.fit_timer = QTimer(self)
+        self.fit_timer.setSingleShot(True)
+        self.fit_timer.timeout.connect(self.fit_content)
+        self.document().contentsChanged.connect(self.schedule_fit)
+
+    def schedule_fit(self):
+        self.fit_timer.start(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.schedule_fit()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.schedule_fit()
+
+    def fit_content(self):
+        if self.isVisible():
+            height = int(self.document().size().height()) + 8
+            self.setFixedHeight(min(self.height_limit, max(26, height)))
+
+
 class DeckCreator(QDialog):
     def __init__(self):
         super().__init__(mw)
@@ -44,6 +75,8 @@ class DeckCreator(QDialog):
         self.draft_path = self.conversation_root() / (
             datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid4().hex[:8] + '.json')
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
         toolbar = QHBoxLayout()
         settings = QPushButton(tr('插件设置'))
         settings.clicked.connect(self.open_configuration)
@@ -73,11 +106,12 @@ class DeckCreator(QDialog):
             widget.setMinimumWidth(0)
             widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             form.addWidget(cell, row, column)
-        for column in range(3):
-            form.setColumnStretch(column, 1)
+        form.setColumnStretch(0, 1)
         self.profile = QComboBox()
         for item in profile_choices():
             self.profile.addItem(item['title'], item['unique'])
+        self.profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.profile.setMinimumContentsLength(12)
         add_control(0, 0, tr('AI 配置'), self.profile)
         self.model_combo = QComboBox()
         for model in mw.col.models.all():
@@ -154,10 +188,11 @@ class DeckCreator(QDialog):
         self.message_layout.setSpacing(8)
         self.message_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.transcript.setWidget(self.messages)
-        layout.addWidget(self.transcript)
+        layout.addWidget(self.transcript, 1)
         self.message = QPlainTextEdit()
         self.message.setPlaceholderText(tr('输入一段文字或主题；也可以继续要求 AI 修改方案。'))
-        self.message.setMaximumHeight(140)
+        line_height = self.message.fontMetrics().lineSpacing()
+        self.message.setFixedHeight(line_height * 5 + 16)
         input_tools = QHBoxLayout()
         original_button = QPushButton(tr('原始材料'))
         original_button.clicked.connect(self.original_dialog.show)
@@ -167,7 +202,9 @@ class DeckCreator(QDialog):
         self.creation_mode.currentIndexChanged.connect(self.update_mode_labels)
         all_topics.clicked.connect(self.list_current_topics)
         input_tools.addWidget(all_topics)
-        input_tools.addWidget(self.scope)
+        input_tools.addStretch()
+        self.scope.setWordWrap(True)
+        input_tools.addWidget(self.scope, 1)
         layout.addLayout(input_tools)
         layout.addWidget(self.message)
         row = QHBoxLayout()
@@ -179,10 +216,18 @@ class DeckCreator(QDialog):
         self.generate.clicked.connect(lambda: self.request(True))
         self.save.clicked.connect(self.add_cards)
         self.generate.hide()
-        for button in (self.send, self.save):
+        row.addStretch()
+        for button in (self.save, self.send):
+            button.setMinimumHeight(34)
+            button.setAutoDefault(False)
             row.addWidget(button)
+        self.send.setStyleSheet("""
+            QPushButton:enabled { background: palette(highlight); color: palette(highlighted-text);
+                border: 2px solid palette(highlight); border-radius: 5px; padding: 4px 12px; }
+            QPushButton:focus { border-color: palette(text); }
+        """)
         layout.addLayout(row)
-        self.status = QLabel(tr('在顶部选择 AI、笔记类型和字段配置，发送材料后即可生成主题。'))
+        self.status = QLabel(tr('发送材料后，可预览笔记并选择保存位置。'))
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.update_mode_labels()
@@ -566,6 +611,13 @@ class DeckCreator(QDialog):
         self.status.setText('已撤销；已分配的编号不会再次使用。')
         self.save_draft()
 
+    def chat_role_color(self, role):
+        dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+        colors = {'user': ('#245c92', '#8bbdf0'),
+                  'assistant': ('#216849', '#78d3a7'),
+                  'system': ('#785213', '#e1b967')}
+        return colors[role][dark]
+
     def add_message(self, role, content, topic_cards=None):
         explanation = None
         if role == 'assistant':
@@ -605,7 +657,7 @@ class DeckCreator(QDialog):
         frame.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         frame.setObjectName('chatMessage')
         frame.setFrameShape(QFrame.Shape.StyledPanel)
-        color = {'user': '#5aa9ef', 'assistant': '#63bf91', 'system': '#d6aa57'}[role]
+        color = self.chat_role_color(role)
         frame.setStyleSheet('QFrame#chatMessage { border: 1px solid palette(mid); border-left: 3px solid ' + color + '; border-radius: 6px; }')
         box = QVBoxLayout(frame)
         box.setAlignment(Qt.AlignmentFlag.AlignTop)
@@ -620,26 +672,13 @@ class DeckCreator(QDialog):
             message_label.setWordWrap(True)
             message_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             box.addWidget(message_label)
-        body = QTextBrowser()
-        body.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        body.setStyleSheet('QTextBrowser { border: none; background: transparent; padding: 0; }')
-        body.setFrameShape(QFrame.Shape.NoFrame)
-        body.setOpenExternalLinks(False)
-        if role == 'assistant':
-            body.setPlainText(content)
-        else:
-            body.setHtml(escape(content).replace('\n', '<br>'))
-        body.setMinimumHeight(26)
-        body.setMaximumHeight(420)
+        body = ChatText(420)
+        body.setPlainText(content)
         box.addWidget(body)
-        def resize_message():
-            body.document().setTextWidth(max(200, body.viewport().width()))
-            body.setFixedHeight(min(420, max(26, int(body.document().size().height()) + 8)))
-        body.document().contentsChanged.connect(resize_message)
-        QTimer.singleShot(0, resize_message)
         if role == 'assistant':
             details = QToolButton()
             details.setText(tr('展开原始回复（JSON）'))
+            details.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             details.setCheckable(True)
             details.setArrowType(Qt.ArrowType.RightArrow)
             body.hide()
@@ -647,8 +686,6 @@ class DeckCreator(QDialog):
                 body.setVisible(checked)
                 details.setText(tr('隐藏原始回复（JSON）') if checked else tr('展开原始回复（JSON）'))
                 details.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
-                if checked:
-                    QTimer.singleShot(0, resize_message)
             details.toggled.connect(toggle_raw)
             box.insertWidget(box.indexOf(body), details)
         self.message_layout.addWidget(frame)
@@ -674,15 +711,8 @@ class DeckCreator(QDialog):
                 switch.clicked.connect(lambda _=False, ident=card['id']: self.switch_chat_version(ident))
                 topic_header.addWidget(switch)
                 group_layout.addLayout(topic_header)
-                text = QTextBrowser()
-                text.setFrameShape(QFrame.Shape.NoFrame)
+                text = ChatText(260)
                 text.setHtml(markdown_to_html(card['content']))
-                text.setStyleSheet('QTextBrowser { border: none; background: transparent; padding: 0; }')
-                def fit_topic(widget=text):
-                    widget.document().setTextWidth(max(180, widget.viewport().width()))
-                    widget.setFixedHeight(min(260, max(26, int(widget.document().size().height()) + 8)))
-                text.document().contentsChanged.connect(fit_topic)
-                QTimer.singleShot(0, fit_topic)
                 group_layout.addWidget(text)
                 box.addWidget(group)
         self.update_scope()
@@ -917,12 +947,13 @@ class DeckCreator(QDialog):
         live = QFrame()
         live.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         live.setObjectName('liveMessage')
-        live.setStyleSheet('QFrame#liveMessage { border: 1px solid palette(mid); border-left: 3px solid #63bf91; border-radius: 6px; }')
+        color = self.chat_role_color('assistant')
+        live.setStyleSheet('QFrame#liveMessage { border: 1px solid palette(mid); border-left: 3px solid ' + color + '; border-radius: 6px; }')
         live_layout = QVBoxLayout(live)
         live_layout.setContentsMargins(10, 7, 10, 7)
         live_layout.setSpacing(6)
         live_title = QLabel(tr('AI · 正在接收主题…'))
-        live_title.setStyleSheet('color: #63bf91; font-weight: bold; border: none;')
+        live_title.setStyleSheet('color: ' + color + '; font-weight: bold; border: none;')
         live_layout.addWidget(live_title)
         self.message_layout.addWidget(live)
         incoming = SimpleQueue()
@@ -951,15 +982,9 @@ class DeckCreator(QDialog):
                 label.setStyleSheet('QCheckBox { font-weight: bold; padding: 8px; }')
                 group_layout.addWidget(label)
                 live_layout.addWidget(group)
-                content_label = QTextBrowser()
+                content_label = ChatText(260)
                 content_label.setPlainText(card['content'])
-                content_label.setFrameShape(QFrame.Shape.NoFrame)
-                content_label.setStyleSheet('QTextBrowser { border: none; background: transparent; padding: 0; }')
                 group_layout.addWidget(content_label)
-                def fit_received(widget=content_label):
-                    widget.document().setTextWidth(max(180, widget.viewport().width()))
-                    widget.setFixedHeight(min(260, max(26, int(widget.document().size().height()) + 8)))
-                QTimer.singleShot(0, fit_received)
             if len(received) > stream_state['count']:
                 QTimer.singleShot(0, lambda: self.transcript.verticalScrollBar().setValue(self.transcript.verticalScrollBar().maximum()))
             stream_state['count'] = len(received)

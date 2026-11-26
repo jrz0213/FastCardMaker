@@ -2048,7 +2048,7 @@ class GuiRuntimeTests(unittest.TestCase):
             common.config_menu()
             self.assertEqual([a.text() for a in root.menuBar().actions()], ['帮助', 'FastCM'])
             menu = root.menuBar().actions()[-1].menu()
-            self.assertEqual([a.text() for a in menu.actions() if not a.isSeparator()], ['全类型查询', 'AI 批量制卡', 'OPTIONS', '后台任务：暂无任务', 'ABOUT'])
+            self.assertEqual([a.text() for a in menu.actions() if not a.isSeparator()], ['全类型查询', 'AI 批量制卡', '后台任务：暂无任务', '恢复未写入结果', 'OPTIONS', 'ABOUT'])
             menu.actions()[0].trigger()
             show.assert_called_once_with()
             menu.actions()[-1].trigger()
@@ -2065,6 +2065,9 @@ class GuiRuntimeTests(unittest.TestCase):
             hooks['browser.setupMenus'][0](browser)
             browser_menu = browser.menuBar().actions()[0].menu()
             self.assertEqual([a.text() for a in browser_menu.actions()][:2], ['QUERY_SELECTED', '全类型查询'])
+            self.assertEqual([None if a.isSeparator() else a.text() for a in browser_menu.actions()],
+                             ['QUERY_SELECTED', '全类型查询', 'AI 批量制卡', None,
+                              '后台任务：暂无任务', '恢复未写入结果', None, 'OPTIONS', 'ABOUT'])
             browser_menu.actions()[1].trigger()
             show.assert_called_once_with(browser)
             next(action for action in browser_menu.actions() if action.text() == 'ABOUT').trigger()

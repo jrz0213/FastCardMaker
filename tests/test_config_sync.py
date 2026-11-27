@@ -15,6 +15,7 @@ class ConfigSyncTests(unittest.TestCase):
 
     def test_manual_mode_never_writes_media_until_explicit_export(self):
         backup = self.host.load('utils.backup_store')
+        self.config.data.pop('backup_mode', None)
         self.config.update({'backup_mode': 'manual', 'dicts': {'test': {'enabled': True}}})
         self.assertTrue(self.media.exists())
         self.assertFalse(backup.archive_path().exists())
@@ -87,6 +88,32 @@ class ConfigSyncTests(unittest.TestCase):
         self.config.import_settings({'ai_settings': {'profiles': [profile]}, 'credential_backup': {'demo': 'new-test-key'}})
         self.assertEqual(self.plain(store.read_settings()['keys'])['demo'], 'new-test-key')
 
+    def test_global_manual_import_writes_machine_paths_only_to_local_configuration(self):
+        backup = self.host.load('utils.backup_store')
+        self.config.update({'dicts': {'words': {'enabled': True}}, 'dirs': ['old-local']})
+        media_before = self.media.read_bytes()
+        archive_before = backup.archive_path().read_bytes()
+        self.config.import_settings(
+            {'ai_settings': {'profiles': []}, 'dicts': {'words': {'enabled': True}}},
+            local_values={'dirs': ['new-local'], 'dicts': {'words': {'mdx_path': 'new.mdx'}},
+                          'tts_settings': {'profiles': []}},
+        )
+        self.assertEqual(self.config.dirs, ['new-local'])
+        self.assertEqual(self.config.dicts['words']['mdx_path'], 'new.mdx')
+        self.assertIn('tts_settings', self.config.data)
+        self.assertEqual(self.media.read_bytes(), media_before)
+        self.assertEqual(backup.archive_path().read_bytes(), archive_before)
+
+    def test_manual_mode_reports_existing_media_conflict(self):
+        self.config.update({'backup_mode': 'auto', 'ai_markdown': True})
+        self.config.update({'backup_mode': 'manual'})
+        self.write_media({'backup_mode': 'manual', 'ai_markdown': False})
+        self.assertIn('ai_markdown', self.config.settings_difference())
+        before = self.media.read_bytes()
+        self.config.resolve_settings('cancel')
+        self.assertEqual(self.media.read_bytes(), before)
+        self.assertTrue(self.config.data['ai_markdown'])
+
     def test_imported_legacy_configuration_uses_first_star(self):
         self.config.import_settings({'123': {'list': [{'name': 'First', 'fields': []}], 'auto': -1}})
         self.assertEqual(self.config.get_maps(123)['auto'], 0)
@@ -112,7 +139,7 @@ class ConfigSyncTests(unittest.TestCase):
         self.assertEqual(reopened.thread_number, 7)
         reopened.update({'thread_number': 8})
         self.assertEqual(legacy.read_bytes(), before)
-        self.assertEqual(self.config.shared_settings()['thread_number'], 8)
+        self.assertEqual(reopened.thread_number, 8)
         self.assertEqual(self.context.Config(self.host.mw).thread_number, 8)
 
     def test_note_type_ids_from_browser_menu_are_normalized_to_json_keys(self):
@@ -134,6 +161,7 @@ class ConfigSyncTests(unittest.TestCase):
         sys.modules.pop(support.PACKAGE + '.context', None)
         self.context = self.host.load('context')
         self.config = self.context.config
+        self.config.data['backup_mode'] = 'auto'
         self.media = Path(self.config.path)
         self.storage = self.host.load('utils.config_storage')
 

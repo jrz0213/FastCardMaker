@@ -15,6 +15,7 @@ from aqt.utils import tooltip
 from .common import inspect_note, FieldResults
 from .worker import QueryWorkerManager
 from .ai_runner import AIQueryRunner, dictionary_notes
+from ..service.tts_runtime import is_tts, referenced_fields
 from .editor_bridge import EditorBarrier, matching_editors
 from .result_cache import ResultCache, missing_media
 from ..service import service_pool
@@ -76,35 +77,46 @@ class QueryJob(QObject):
         self.ai = AIQueryRunner(self.snapshots, mappings=mappings, model=model, fields=fields,
                                 flush=flush, writer=writer)
         self.dictionary = QueryWorkerManager()
-        self.dictionary.flush = flush
+        self.audio = QueryWorkerManager()
+        self.field_workers = {'dictionary': self.dictionary, 'audio': self.audio}
         self.original_writer = writer
-        self.dictionary.writer = self.ai.writer = self.save_note
-        self.dictionary.query_fields = fields
-        self.dictionary.query_mappings = deepcopy(mappings)
-        self.dictionary.query_settings = self.ai.query_settings = query_settings
+        self.ai.writer = self.save_note
+        self.ai.query_settings = query_settings
         self.connections = {(task[3]['dict_unique'], task[0].model['id']):
                             snapshot_connection(task[3]['dict_unique'], task[0].model['id'])
                             for task in self.ai.tasks}
-        self.dictionary.include_ai = False
-        self.regular = dictionary_notes(self.snapshots, fields, mappings)
-        for snapshot in self.regular:
-            self.dictionary.queue.put(snapshot)
+        self.regular = dictionary_notes(self.snapshots, fields, mappings, source_kind='dictionary')
+        self.audio_notes = dictionary_notes(self.snapshots, fields, mappings, source_kind='audio')
+        self.field_notes = {'dictionary': self.regular, 'audio': self.audio_notes}
         self.window = QueryProgressWindow(len(self.regular), self.ai.total_requests, ai_send_rate(),
-                                          mw if isinstance(mw, QWidget) else None, show_window=not start_in_background)
-        self.dictionary.progress = self.window.dictionary
+                                          mw if isinstance(mw, QWidget) else None, show_window=not start_in_background,
+                                          audio_total=len(self.audio_notes))
         self.window.background_requested.connect(self.background)
-        self.dictionary.handle_result = self._dictionary_result
+        for kind, manager in self.field_workers.items():
+            manager.flush = flush
+            manager.writer = self.save_note
+            manager.query_fields = fields
+            manager.query_mappings = deepcopy(mappings)
+            manager.query_settings = query_settings
+            manager.include_ai = False
+            manager.source_kind = kind
+            manager.progress = getattr(self.window, kind)
+            manager.handle_result = self._field_result_handler(kind)
+            for snapshot in self.field_notes[kind]:
+                manager.queue.put(snapshot)
         self.done = self.cancelled = False
         self.is_background = start_in_background
         self.silent = False
-        self.conflicts = self.completed_ai = self.completed_dictionary = 0
+        self.conflicts = self.completed_ai = 0
+        self.completed_fields = dict.fromkeys(self.field_workers, 0)
         self.notices = []
-        self.total = len(self.regular) + self.ai.total_requests
+        self.total = len(self.regular) + len(self.audio_notes) + self.ai.total_requests
         self.executor = None
         self.pending = {}
         self.write_queue = deque()
         self.result_queue = deque()
-        self.dictionary_remaining = Counter(id(note) for note in self.regular)
+        self.field_remaining = {kind: Counter(id(note) for note in snapshots)
+                                for kind, snapshots in self.field_notes.items()}
         self.ai_remaining = Counter(id(request.tasks[0][0]) for request in self.ai.requests)
         self.write_interval = 30.0
         self.next_write_at = None
@@ -138,7 +150,7 @@ class QueryJob(QObject):
 
     @property
     def completed(self):
-        return self.completed_dictionary + self.completed_ai + len(self.ai.validation_errors)
+        return sum(self.completed_fields.values()) + self.completed_ai + len(self.ai.validation_errors)
 
     def save_note(self, note):
         if self.staged_note is not None:
@@ -189,7 +201,7 @@ class QueryJob(QObject):
 
     @property
     def failed(self):
-        return self.dictionary.fails + self.ai.failed
+        return self.dictionary.fails + self.audio.fails + self.ai.failed
 
     def start(self):
         self.started_at = time.monotonic()
@@ -197,8 +209,9 @@ class QueryJob(QObject):
         _jobs.append(self)
         progress_hub().current = self
         progress_hub().started.emit(self)
-        if self.regular:
-            self.dictionary.start()
+        for kind, manager in self.field_workers.items():
+            if self.field_notes[kind]:
+                manager.start()
         if self.ai.requests:
             self.executor = ThreadPoolExecutor(max_workers=min(MAX_IN_FLIGHT, len(self.ai.requests)))
             for _ in range(min(MAX_IN_FLIGHT, len(self.ai.requests))):
@@ -253,20 +266,23 @@ class QueryJob(QObject):
             self.conflicts += len(targets)
             return None
 
-    def _dictionary_result(self, snapshot, results, success, missed_css):
-        self.completed_dictionary += 1
-        self.dictionary_remaining[id(snapshot)] -= 1
-        if self.dictionary.cancelled or self.window.dictionary.abort():
-            return
-        self.cache_result(snapshot, 'dictionary', {'results': dict(results),
-            'errors': getattr(results, 'errors', []), 'success': success, 'missed_css': missed_css})
-        self.result_queue.append(('dictionary', snapshot,
-            lambda: self._apply_dictionary(snapshot, results, success, missed_css)))
+    def _field_result_handler(self, kind):
+        def handle(snapshot, results, success, missed_css):
+            self.completed_fields[kind] += 1
+            self.field_remaining[kind][id(snapshot)] -= 1
+            manager = self.field_workers[kind]
+            if manager.cancelled or manager.progress.abort():
+                return
+            self.cache_result(snapshot, kind, {'results': dict(results),
+                'errors': getattr(results, 'errors', []), 'success': success, 'missed_css': missed_css})
+            self.result_queue.append((kind, snapshot,
+                lambda: self._apply_fields(kind, snapshot, results, success, missed_css)))
+        return handle
 
     def cache_result(self, snapshot, kind, payload):
         if not self.flush:
             return
-        values = payload['results'].values() if kind == 'dictionary' else (
+        values = payload['results'].values() if kind in self.field_workers else (
             payload['result'].values() if payload['merged'] else [payload['result']])
         if not self.ai.query_settings.force_update and not any(value.get('result') for value in values):
             return
@@ -337,7 +353,8 @@ class QueryJob(QObject):
         grouped, deferred = {}, deque()
         for kind, snapshot, action in self.result_queue:
             identity = id(snapshot)
-            settled = ((self.dictionary_remaining[identity] <= 0 or self.dictionary.cancelled) and
+            settled = (all(self.field_remaining[name][identity] <= 0 or manager.cancelled
+                           for name, manager in self.field_workers.items()) and
                        (self.ai_remaining[identity] <= 0 or self.ai.cancelled.is_set()))
             if identity in blocked or not settled:
                 deferred.append((kind, snapshot, action))
@@ -363,24 +380,35 @@ class QueryJob(QObject):
             self.next_write_at = now + self.write_interval
         return True
 
-    def _apply_dictionary(self, snapshot, results, success, missed_css):
-        if self.dictionary.cancelled:
+    def _apply_fields(self, kind, snapshot, results, success, missed_css):
+        manager = self.field_workers[kind]
+        if manager.cancelled:
             return
-        source = inspect_note(snapshot)[0]
+        source, _, mappings = inspect_note(snapshot)
+        names = [field['name'] for field in snapshot.model['flds']]
         filtered = FieldResults()
         filtered.errors.extend(getattr(results, 'errors', []))
         note = None
         for target, result in results.items():
-            current = self.current_note(snapshot, [target], [source])
+            dependencies = [source]
+            if kind == 'audio':
+                field = names[target]
+                mapping = next((item for index, item in enumerate(mappings)
+                                if is_tts(item.get('dict_unique')) and
+                                (item.get('fld_name') == field or not item.get('fld_name') and
+                                 item.get('fld_ord', index) == target)), {})
+                references = referenced_fields(mapping.get('ai_prompt', ''), field)
+                dependencies = [index for index, name in enumerate(names) if name in references]
+            current = self.current_note(snapshot, [target], dependencies)
             if current is not None:
                 note = current
                 filtered[target] = result
         if note is None and not results:
             note = self.current_note(snapshot, [], [])
         if note is not None:
-            previous = self.dictionary.fields
-            QueryWorkerManager.handle_result(self.dictionary, note, filtered, success, missed_css)
-            if self.dictionary.fields > previous:
+            previous = manager.fields
+            QueryWorkerManager.handle_result(manager, note, filtered, success, missed_css)
+            if manager.fields > previous:
                 self.mirror_live(snapshot, note, filtered)
 
     def mirror_live(self, snapshot, note, targets):
@@ -424,10 +452,11 @@ class QueryJob(QObject):
         if self.window.ai.abort():
             self.ai.was_cancelled = True
             self.ai.cancelled.set()
-        if self.window.dictionary.abort():
-            self.dictionary.cancelled = True
-            for worker in self.dictionary.workers:
-                worker.exit = True
+        for manager in self.field_workers.values():
+            if manager.progress.abort():
+                manager.cancelled = True
+                for worker in manager.workers:
+                    worker.exit = True
         for future in list(self.pending):
             if not future.done():
                 continue
@@ -448,10 +477,11 @@ class QueryJob(QObject):
                     self.ai.errors[message] = self.ai.errors.get(message, 0) + 1
                     logger.error('Background field update failed: %s', type(error).__name__)
                 self.submit()
-        dictionary_done = all(not worker.isRunning() for worker in self.dictionary.workers)
+        field_done = {kind: (all(not worker.isRunning() for worker in manager.workers) and
+                            (self.completed_fields[kind] >= len(self.field_notes[kind]) or manager.cancelled))
+                      for kind, manager in self.field_workers.items()}
         self.poll_cache()
-        queries_done = (not self.pending and dictionary_done and
-                        (self.completed_dictionary >= len(self.regular) or self.dictionary.cancelled))
+        queries_done = not self.pending and all(field_done.values())
         if queries_done and self.query_finished_at is None:
             self.query_finished_at = time.monotonic()
         cleanup_done = self.prepare_round(queries_done)
@@ -466,19 +496,19 @@ class QueryJob(QObject):
             self.window.write_status.setText(tr('正在清理已写入的缓存…'))
         self.window.write_status.setVisible(self.phase != 'query')
         self.window.ai.update(self.completed_ai + len(self.ai.validation_errors), self.ai.failed)
-        self.window.dictionary.update(self.completed_dictionary, self.dictionary.fails)
+        for kind, manager in self.field_workers.items():
+            manager.progress.update(self.completed_fields[kind], manager.fails,
+                                    skipped=manager.skips if kind == 'audio' else 0)
         self.changed.emit()
-        ai_writes = self.writing or bool(self.write_queue) or any(kind == 'ai' for kind, _, _ in self.result_queue)
-        dictionary_writes = self.writing or bool(self.write_queue) or any(kind == 'dictionary' for kind, _, _ in self.result_queue)
-        if not self.pending and not ai_writes:
+        waiting = {kind for kind, _, _ in self.result_queue}
+        saving = self.writing or bool(self.write_queue)
+        if not self.pending and not saving and 'ai' not in waiting:
             self.window.ai.finish()
-        if dictionary_done and not dictionary_writes and (self.completed_dictionary >= len(self.regular) or self.dictionary.cancelled):
-            self.window.dictionary.finish()
-        if (not self.pending and dictionary_done and not self.writing and not self.write_queue and
+        for kind, manager in self.field_workers.items():
+            if field_done[kind] and not saving and kind not in waiting:
+                manager.progress.finish()
+        if (queries_done and not saving and
                 not self.result_queue and not self.cache_pending and self.collecting and cleanup_done):
-            # Worker result signals may still be queued ahead of the next timer tick.
-            if self.completed_dictionary < len(self.regular) and not self.dictionary.cancelled:
-                return
             self.finish()
 
     def _write_error(self, kind, error):
@@ -487,8 +517,9 @@ class QueryJob(QObject):
             self.ai.failed += 1
             self.ai.errors[message] = self.ai.errors.get(message, 0) + 1
         else:
-            self.dictionary.fails += 1
-            self.dictionary.errors.append(message)
+            manager = self.field_workers[kind]
+            manager.fails += 1
+            manager.errors.append(message)
         logger.error('Background write stopped: %s', getattr(error, 'code', type(error).__name__))
 
     def _drain_writes(self):
@@ -528,16 +559,20 @@ class QueryJob(QObject):
             return
         staged = copy(note)
         staged.fields = list(note.fields)
-        self.dictionary.query_settings = self.ai.query_settings = snapshot._query_settings
+        self.ai.query_settings = snapshot._query_settings
+        for manager in self.field_workers.values():
+            manager.query_settings = snapshot._query_settings
         self.staged_note, self.staged_targets = staged, set()
         self.staged_base = note
         before_ai = self.ai.updated_fields
         before_notes = set(self.ai.updated_notes)
-        before_dictionary = (self.dictionary.counter, self.dictionary.fields, self.dictionary.skips)
+        before_fields = [(manager, manager.counter, manager.fields, manager.skips)
+                         for manager in self.field_workers.values()]
         cancelled_results = False
         try:
             for kind, action in actions:
-                if (kind == 'ai' and self.ai.cancelled.is_set()) or (kind == 'dictionary' and self.dictionary.cancelled):
+                cancelled = self.ai.cancelled.is_set() if kind == 'ai' else self.field_workers[kind].cancelled
+                if cancelled:
                     cancelled_results = True
                     continue
                 try:
@@ -556,7 +591,8 @@ class QueryJob(QObject):
                     note.fields[:] = original
                     self.ai.updated_fields = before_ai
                     self.ai.updated_notes = before_notes
-                    self.dictionary.counter, self.dictionary.fields, self.dictionary.skips = before_dictionary
+                    for manager, counter, fields, skips in before_fields:
+                        manager.counter, manager.fields, manager.skips = counter, fields, skips
                     raise
                 if self.flush:
                     mid = snapshot.model['id']
@@ -593,9 +629,10 @@ class QueryJob(QObject):
 
     def cancel(self, *_, wait=False):
         self.cancelled = True
-        self.dictionary.cancelled = True
-        for worker in self.dictionary.workers:
-            worker.exit = True
+        for manager in self.field_workers.values():
+            manager.cancelled = True
+            for worker in manager.workers:
+                worker.exit = True
         self.ai.was_cancelled = True
         self.ai.cancelled.set()
         self.write_queue.clear()
@@ -638,7 +675,7 @@ class QueryJob(QObject):
         self.timings['refresh'] = self.refresh_seconds + time.monotonic() - refresh_started
         logger.info('Batch timing: query=%.3fs cache_wait=%.3fs save=%.3fs cleanup=%.3fs refresh=%.3fs notes=%s fields=%s',
                     self.timings['query'], self.timings['cache_wait'], self.timings['save'], self.timings['cleanup'],
-                    self.timings['refresh'], len(self.snapshots), self.dictionary.fields + self.ai.updated_fields)
+                    self.timings['refresh'], len(self.snapshots), self.dictionary.fields + self.audio.fields + self.ai.updated_fields)
         if self in _jobs:
             _jobs.remove(self)
         if progress_hub().current is self:
@@ -651,9 +688,10 @@ class QueryJob(QObject):
         if self.token == profile_token() and not self.silent:
             message = (tr('字段更新完成：词典 %s 个字段 · AI %s 个字段 · 失败 %s · 冲突跳过 %s') %
                        (self.dictionary.fields, self.ai.updated_fields, self.failed, self.conflicts))
-            if self.cancelled or self.dictionary.cancelled or self.ai.was_cancelled:
+            message += tr(' · 音频 %s 个字段') % self.audio.fields
+            if self.cancelled or self.dictionary.cancelled or self.audio.cancelled or self.ai.was_cancelled:
                 message += tr(' · 已取消')
-            reasons = self.dictionary.errors + list(self.ai.errors) + self.ai.validation_errors
+            reasons = self.dictionary.errors + self.audio.errors + list(self.ai.errors) + self.ai.validation_errors
             if reasons:
                 message += '\n' + tr('失败详情：%s') % '\n'.join(str(reason)[:250] for reason in reasons[:3])
             if self.notices:
@@ -727,7 +765,8 @@ def recover_results(parent=None):
             groups[identity] = snapshot
         payload = record['payload']
         job.cache_keys.setdefault(id(snapshot), []).append(key)
-        if record['kind'] == 'dictionary':
+        kind = record['kind']
+        if kind in job.field_workers:
             results = FieldResults()
             results.errors.extend(payload['errors'])
             for target, value in payload['results'].items():
@@ -736,10 +775,10 @@ def recover_results(parent=None):
                     results.errors.append(tr('恢复结果引用的媒体文件不存在：%s') % '、'.join(missing))
                 else:
                     results[int(target)] = QueryResult(value)
-            job.completed_dictionary += 1
-            job.result_queue.append(('dictionary', snapshot,
-                lambda snapshot=snapshot, results=results, payload=payload:
-                    job._apply_dictionary(snapshot, results, payload['success'], payload['missed_css'])))
+            job.completed_fields[kind] += 1
+            job.result_queue.append((kind, snapshot,
+                lambda kind=kind, snapshot=snapshot, results=results, payload=payload:
+                    job._apply_fields(kind, snapshot, results, payload['success'], payload['missed_css'])))
         else:
             tasks = [(snapshot, *task) for task in payload['tasks']]
             request = SimpleNamespace(tasks=tasks, merged=payload['merged'])
@@ -756,7 +795,8 @@ def recover_results(parent=None):
                 job.result_queue.append(('ai', snapshot,
                     lambda request=request, result=result: job.apply_ai(request, result)))
     job.snapshots = list(groups.values())
-    job.total = job.completed_ai + job.completed_dictionary
-    job.window.ai.total = job.completed_ai
-    job.window.dictionary.total = job.completed_dictionary
+    job.total = job.completed_ai + sum(job.completed_fields.values())
+    job.window.ai.start(max=job.completed_ai)
+    for kind, manager in job.field_workers.items():
+        manager.progress.start(max=job.completed_fields[kind])
     return job.start()

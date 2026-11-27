@@ -112,7 +112,7 @@ class GuiRuntimeTests(unittest.TestCase):
         dialog.auto_select_all.click()
         self.assertTrue(all(dialog.auto_models.item(i).checkState() == self.qt.Qt.CheckState.Unchecked for i in range(2)))
 
-    def test_zip_export_uses_only_saved_values_without_saving_or_closing_settings(self):
+    def test_global_export_uses_only_saved_values_without_saving_or_closing_settings(self):
         self.background_host()
         sys.modules.pop(support.PACKAGE + '.gui.setting', None)
         dialog = self.load('gui.setting').SettingDialog(None)
@@ -125,20 +125,21 @@ class GuiRuntimeTests(unittest.TestCase):
         dialog.ai_timeout.setValue(123)
         dialog.auto_interval.setValue(17)
         initial = deepcopy(dialog._initial_values)
-        destination = str(Path(self.host.mw.pm.profileFolder()) / 'settings.zip')
-        with patch.object(backup.QFileDialog, 'getSaveFileName', return_value=(destination, '')), \
+        destination = str(Path(self.host.mw.pm.profileFolder()) / 'settings.json')
+        with patch.object(backup.QDialog, 'exec', return_value=self.qt.QDialog.DialogCode.Accepted), \
+                patch.object(backup.QFileDialog, 'getSaveFileName', return_value=(destination, '')), \
                 patch.object(store, 'read_settings', return_value={'profiles': [], 'keys': {'demo': 'test-key'},
-                    'transport': {'timeout': 90, 'connect_timeout': 10, 'retries': 2}}), \
-                patch.object(self.load('utils.backup_store'), 'write_bundle') as write, \
-                patch.object(dialog, 'save') as save, \
-                patch.object(backup.QMessageBox, 'information'):
+                    'transport': {'timeout': 90, 'connect_timeout': 10, 'retries': 2}}) as read, \
+                patch.object(dialog, 'save') as save, patch.object(dialog, 'show_path_report'):
             backup.export_backup(dialog)
         save.assert_not_called()
-        exported = write.call_args.kwargs['settings']
-        self.assertNotIn('auto_run', exported)
-        self.assertEqual(exported['ai_settings']['transport']['retries'], 2)
-        self.assertEqual(exported['ai_settings']['transport']['timeout'], 90)
-        self.assertNotIn('credential_backup', exported)
+        read.assert_called_once_with(include_keys=False)
+        exported = json.loads(Path(destination).read_bytes())
+        self.assertEqual(exported['settings']['auto_run']['interval_minutes'], 5)
+        self.assertEqual(exported['settings']['ai_settings']['transport']['retries'], 2)
+        self.assertEqual(exported['settings']['ai_settings']['transport']['timeout'], 90)
+        self.assertNotIn('ai_keys', exported)
+        self.assertNotIn('test-key', json.dumps(exported))
         self.assertEqual(dialog._initial_values, initial)
         self.assertNotEqual(dialog.widget_values(), initial)
 
@@ -167,13 +168,13 @@ class GuiRuntimeTests(unittest.TestCase):
         dialog = self.load('gui.setting').SettingDialog(None)
         self.widgets.append(dialog)
         self.assertTrue(dialog.auto_panel.isHidden())
-        self.assertTrue(dialog.backup_manual.isHidden())
+        self.assertFalse(dialog.backup_manual.isHidden())
         self.assertFalse(hasattr(dialog, 'backup_api_keys'))
         self.assertNotIn('backup_api_keys', dialog.pending_settings())
-        self.load('gui.backup_controls').choose_mode(dialog, 'manual')
+        self.load('gui.backup_controls').choose_mode(dialog, 'auto')
         self.assertFalse(dialog.backup_manual.isHidden())
         self.assertNotEqual(dialog.widget_values(), dialog._initial_values)
-        self.load('gui.backup_controls').choose_mode(dialog, 'auto')
+        self.load('gui.backup_controls').choose_mode(dialog, 'manual')
         self.assertEqual(dialog.widget_values(), dialog._initial_values)
         dialog.auto_enabled.setChecked(True)
         self.assertFalse(dialog.auto_panel.isHidden())
@@ -276,7 +277,7 @@ class GuiRuntimeTests(unittest.TestCase):
                 dialog.clickedButton.return_value = {'overwrite': overwrite, 'sync': sync, 'cancel': cancel}[action]
                 self.assertTrue(module.check_settings(None))
                 self.host.config.resolve_settings.assert_called_with(action)
-                self.assertIn('本机 → 媒体文件夹', dialog.setInformativeText.call_args.args[0])
+                self.assertIn('用本机覆盖媒体配置', dialog.setInformativeText.call_args.args[0])
                 if action != 'sync':
                     updater.assert_not_called()
 
@@ -288,6 +289,9 @@ class GuiRuntimeTests(unittest.TestCase):
         self.host.config.import_settings = Mock()
         dialog = module.SettingDialog(None)
         self.widgets.append(dialog)
+        self.assertFalse(dialog.backup_manual.isHidden())
+        self.assertEqual(dialog.import_backup_button.text(), '导入配置')
+        self.assertEqual(dialog.export_backup_button.text(), '导出配置')
         with patch.object(module.QFileDialog, 'getOpenFileName', return_value=('', '')) as picker:
             dialog.read_configuration()
         self.assertEqual(picker.call_args.args[2], self.host.config.media_dir)
@@ -319,7 +323,8 @@ class GuiRuntimeTests(unittest.TestCase):
         sys.modules.pop(support.PACKAGE + '.gui.setting', None)
         dialog = self.load('gui.setting').SettingDialog(None)
         self.widgets.append(dialog)
-        self.assertEqual([dialog.settings_tabs.tabText(i) for i in range(3)], ['AI 设置', '词典设置', '通用设置'])
+        self.assertEqual([dialog.settings_tabs.tabText(i) for i in range(dialog.settings_tabs.count())],
+                         ['AI 设置', '词典设置', '通用设置'])
         self.assertFalse(dialog.css_panel.isAncestorOf(dialog.style_types))
         self.assertTrue(dialog.css_panel.isHidden())
         dialog.css_toggle.setChecked(True)
@@ -333,6 +338,503 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(settings.transport_settings()['connect_timeout'], 17)
         self.assertEqual(settings.transport_settings()['retries'], 0)
         self.assertEqual(settings.ai_send_rate(), 50)
+
+    def test_tts_has_one_settings_entry_and_new_profiles_default_to_cloud(self):
+        self.background_host()
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        module = self.load('gui.setting')
+        module.config.data = {}
+        general = module.SettingDialog(None)
+        speech = module.SettingDialog(None, tts_only=True)
+        self.widgets.extend((general, speech))
+        self.assertNotIn('语音合成', [general.settings_tabs.tabText(i) for i in range(general.settings_tabs.count())])
+        self.assertIsInstance(speech.tts_profile, self.qt.QListWidget)
+        self.assertEqual(speech.tts_provider.currentData(), 'dashscope')
+        self.assertEqual(speech.tts_connection.currentData(), 'service')
+        self.assertEqual(speech.tts_voice.text(), 'Cherry')
+        self.assertEqual(speech.tts_language.text(), 'Auto')
+        add = next(button for button in speech.findChildren(self.qt.QToolButton) if button.menu())
+        self.assertEqual(add.menu().actions()[0].text(), '本地 TTS')
+        add.menu().actions()[0].trigger()
+        self.assertEqual(speech.tts_provider.currentData(), 'qwen3')
+        self.assertTrue(speech.tts_model.isEditable())
+        self.assertGreater(speech.tts_model.count(), 1)
+        speech.add_tts_profile('custom')
+        self.assertTrue(speech.tts_model.isHidden())
+        self.assertFalse(speech.tts_adapter_row.isHidden())
+        self.assertIn('fastcm_tts(txt, path)', speech.tts_docs.text())
+        self.assertEqual(speech.tts_audio_format.currentData(), 'wav')
+        speech.tts_audio_format.setCurrentIndex(speech.tts_audio_format.findData('mp3'))
+        self.assertEqual(speech.tts_values()['audio_format'], 'mp3')
+        minimal = dict(speech.tts_values(), id='script', python=sys.executable, adapter='adapter.py')
+        settings = types.SimpleNamespace(data={'tts_settings': {'profiles': [minimal]}})
+        self.assertEqual(module.tts_runtime.tts_choices(settings)[0]['unique'], 'tts:script')
+        self.assertEqual(json.loads(module.tts_runtime.request(minimal, 'test', 'test.wav')),
+                         {'text': 'test', 'output_path': 'test.wav'})
+
+    def test_tts_cloud_presets_synthesize_and_keep_credentials_in_the_vault(self):
+        import base64
+        self.background_host()
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        module = self.load('gui.setting')
+        cloud = self.load('service.tts_cloud')
+        runtime = self.load('service.tts_runtime')
+        module.config.data = {}
+        dialog = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(dialog)
+        dialog.tts_key.setText('mock-tts-key')
+        vault = {}
+        with patch.object(cloud.system_password, 'write', side_effect=lambda key, ident: vault.update({ident: key})), \
+                patch.object(cloud.system_password, 'read', side_effect=vault.get), \
+                patch.object(module.config, 'update', side_effect=module.config.data.update):
+            self.assertIsNot(dialog.save(), False)
+            profile = module.config.data['tts_settings']['profiles'][0]
+            self.assertNotIn('mock-tts-key', json.dumps(module.config.data))
+            self.assertEqual(cloud.credentials(profile), {'key': 'mock-tts-key'})
+            self.assertEqual(len(runtime.tts_choices(module.config)), 1)
+            self.assertEqual(cloud.credentials(dict(profile, endpoint='https://example.test/api')), {})
+
+        pcm = bytes(320)
+        audio = cloud._wav(pcm, 16000)
+        result_url = 'http://tts-results.oss-cn-beijing.aliyuncs.com/sample.wav'
+        outputs = {
+            'dashscope': [json.dumps({'output': {'audio': {'url': result_url}}}).encode(), audio],
+            'azure': [audio],
+            'google': [json.dumps({'steps': [{'type': 'model_output', 'content': [
+                {'type': 'audio', 'data': base64.b64encode(audio).decode()}]}]}).encode()],
+            'elevenlabs': [pcm],
+            'polly': [pcm],
+        }
+        for provider, replies in outputs.items():
+            with self.subTest(provider=provider), patch.object(cloud, '_request', side_effect=replies) as request:
+                data = cloud.synthesize({'provider': provider, **cloud.defaults(provider)}, 'Hello & goodbye.',
+                                        lambda: False, {'key': 'test-key', 'secret': 'test-secret'})
+                self.assertEqual(data[:4], b'RIFF')
+                self.assertTrue(request.call_args_list[0].args[0].startswith('https://'))
+                if provider == 'dashscope':
+                    self.assertEqual(request.call_args.args[1], {})
+                    self.assertTrue(request.call_args.args[0].startswith('https://'))
+                if provider == 'azure':
+                    self.assertIn(b'&amp;', request.call_args.args[3])
+                if provider == 'polly':
+                    self.assertIn('/us-east-1/polly/aws4_request', request.call_args.args[1]['Authorization'])
+
+    def test_tts_profile_is_available_in_field_sources(self):
+        self.background_host()
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        settings = self.load('gui.setting')
+        settings.config.data = {'tts_settings': {'profiles': [
+            {'id': 'voice', 'name': 'Local Qwen', 'provider': 'qwen3', 'connection': 'local',
+             'python': sys.executable, 'model': 'test-model'},
+        ]}}
+        controller, _, _ = self.actual_services_controller([])
+        sources = controller.preview_services()
+        self.assertEqual(sources['tts'][0]['unique'], 'tts:voice')
+        controls = self.load('gui.mapping_controls')
+        combo = self.qt.QComboBox()
+        controls.fill_dict_combo_options(None, combo, 'tts:voice', sources)
+        self.assertEqual(combo.currentData(), 'tts:voice')
+        self.assertIn('Local Qwen', combo.currentText())
+
+    def test_tts_default_template_uses_the_current_field_name(self):
+        self.background_host()
+        mapping = self.load('gui.ai_mapping')
+        combo = self.qt.QComboBox()
+        combo.addItem('Test TTS', 'tts:test')
+        field_combo = self.qt.QComboBox()
+        parent = types.SimpleNamespace(_is_building=True)
+        stack, editor, refresh = mapping.prompt_controls(combo, field_combo, '', parent, '单词')
+        self.widgets.append(stack)
+        self.assertEqual(editor.currentText(), '{{单词}}{{sound:单词}}')
+        self.assertEqual(editor.editor.placeholderText(), '{{单词}}{{sound:单词}}')
+        self.assertEqual(editor.toPlainText(), '')
+        editor.setPlainText('{{sound:例句}}')
+        refresh()
+        self.assertEqual(editor.currentText(), '{{sound:例句}}')
+
+    def test_tts_settings_are_saved_and_kept_local(self):
+        self.background_host()
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        module = self.load('gui.setting')
+        dialog = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(dialog)
+        endpoint = 'https://example.test/v1/audio/speech'
+        dialog.tts_provider.setCurrentIndex(dialog.tts_provider.findData('dashscope'))
+        dialog.tts_address.setText(endpoint)
+        dialog.tts_model.setEditText('Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice')
+        dialog.tts_voice.setText('Vivian')
+        dialog.tts_device.setCurrentIndex(dialog.tts_device.findData('cuda'))
+        module.config.data = {}
+        with patch.object(module.config, 'update', side_effect=module.config.data.update):
+            self.assertIsNot(dialog.save(), False)
+        reopened = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(reopened)
+        self.assertEqual(reopened.tts_values(), dialog.tts_values())
+        self.assertEqual(reopened.tts_device.currentData(), 'cuda')
+        self.assertFalse(reopened.tts_address.isHidden())
+        self.assertTrue(reopened.tts_device.isHidden())
+        reopened.load_tts_settings({'provider': 'dashscope', 'name': 'Cloud test', 'endpoint': endpoint, 'device': 'cuda'})
+        self.assertEqual(reopened.tts_connection.currentData(), 'service')
+        page = reopened.settings_tabs.widget(reopened.tts_tab)
+        self.assertTrue(any('collection.media' in label.text() for label in page.findChildren(self.qt.QLabel)))
+        storage = self.load('utils.config_storage')
+        self.assertNotIn('tts_settings', storage.portable(module.config.data))
+        reopened.tts_address.setText('http://localhost:invalid/v1/audio/speech')
+        with patch.object(module.QMessageBox, 'warning'):
+            self.assertIs(reopened.save(), False)
+        self.assertEqual(module.config.data['tts_settings']['profiles'][0]['endpoint'], endpoint)
+
+    def test_tts_profiles_keep_individual_values_and_presets(self):
+        self.background_host()
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        module = self.load('gui.setting')
+        module.config.data = {'tts_settings': {'provider': 'qwen3', 'model': 'existing-model', 'voice': 'Vivian'}}
+        dialog = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(dialog)
+        self.assertEqual(dialog.tts_profile.count(), 1)
+        original = dialog.tts_current
+        self.assertEqual(dialog.tts_model.currentText(), 'existing-model')
+        dialog.tts_voice.setText('Ryan')
+        dialog.tts_parameters.setPlainText('{"max_new_tokens": 2048}')
+        self.assertIn('polly', module.TTS_WEB_PRESETS)
+        preset_count = len(module.TTS_WEB_PRESETS)
+        for key, (_label, endpoint, models, voice, language, _docs) in module.TTS_WEB_PRESETS.items():
+            dialog.add_tts_profile(key)
+            self.assertEqual(dialog.tts_connection.currentData(), 'service')
+            self.assertEqual(dialog.tts_address.text(), endpoint)
+            self.assertEqual(dialog.tts_model.currentText(), models[0] if models else '')
+            self.assertEqual(dialog.tts_language.text(), language)
+            self.assertEqual(dialog.tts_voice.text(), voice)
+        web_profile = dialog.tts_current
+        dialog.tts_name.setText('English narration')
+        dialog.rename_tts_profile('English narration')
+        with patch.object(module.config, 'update', side_effect=module.config.data.update):
+            self.assertIsNot(dialog.save(), False)
+        reopened = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(reopened)
+        self.assertEqual(reopened.tts_profile.count(), 1 + preset_count)
+        self.assertEqual(reopened.tts_current, web_profile)
+        self.assertEqual(reopened.tts_profile.currentItem().text(), 'English narration')
+        reopened.tts_profile.setCurrentRow(0)
+        self.assertEqual(reopened.tts_voice.text(), 'Ryan')
+        self.assertEqual(reopened.tts_values()['parameters'], {'max_new_tokens': 2048})
+        self.assertEqual(reopened.tts_model_label.text(), '模型 ID 或本地目录')
+        reopened.tts_parameters.setPlainText('{broken')
+        reopened.tts_profile.setCurrentRow(preset_count)
+        with patch.object(module.QMessageBox, 'warning'):
+            self.assertIs(reopened.save(), False)
+        self.assertEqual(reopened.tts_current, original)
+        self.assertEqual(reopened.tts_parameters.toPlainText(), '{broken')
+        with patch.object(module.QMessageBox, 'question', return_value=module.QMessageBox.StandardButton.Yes):
+            reopened.delete_tts_profile()
+        self.assertEqual(reopened.tts_profile.count(), preset_count)
+        self.assertNotIn(original, reopened.tts_profiles)
+
+    def test_global_import_accepts_previous_single_tts_json(self):
+        self.background_host()
+        transfer = self.load('service.settings_transfer')
+        local = {'provider': 'qwen3', 'connection': 'local', 'endpoint': '', 'model': 'local-model',
+                 'voice': 'Vivian', 'device': 'cpu', 'python': sys.executable,
+                 'parameters': {'load': {'dtype': 'bfloat16'}}}
+        previous = {'ai_send_mode': 'note'}
+        bundle = transfer.parse(local, previous)
+        self.assertEqual(bundle['settings']['ai_send_mode'], 'note')
+        self.assertEqual(bundle['tts'][0]['profile'], dict(local, name='TTS'))
+
+    def test_tts_adapter_runs_custom_function_with_configured_parameters(self):
+        _, _, _, note, _ = self.background_host(['Hello from FastCard Maker.', '', ''])
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        module = self.load('gui.setting')
+        settings = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(settings)
+        adapter = Path(module.mw.pm.profileFolder()) / 'custom_adapter.py'
+        adapter.write_text(
+            "import json, sys, wave\n"
+            "def generate_voice(sentence, length):\n"
+            "    assert sentence == 'Hello from FastCard Maker.'\n"
+            "    return bytes(length * 16000 * 2)\n"
+            "request = json.load(sys.stdin)\n"
+            "assert request['model'] == 'custom-model' and request['device'] == 'cpu'\n"
+            "assert request['voice'] == 'test-voice'\n"
+            "frames = generate_voice(request['text'], request['parameters']['generate']['length'])\n"
+            "with wave.open(request['output_path'], 'wb') as audio:\n"
+            "    audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))\n"
+            "    audio.writeframes(frames)\n",
+            encoding='utf-8',
+        )
+        payload = {'name': 'Custom local adapter', 'provider': 'custom', 'connection': 'local',
+                   'endpoint': '', 'model': 'custom-model', 'voice': 'test-voice', 'device': 'cpu',
+                   'python': sys.executable, 'adapter': str(adapter), 'parameters': {'generate': {'length': 1}}}
+        settings.add_tts_profile('custom', payload)
+        self.assertEqual(settings.tts_profile.currentItem().text(), payload['name'])
+        self.assertEqual(settings.tts_values()['adapter'], str(adapter))
+        self.assertFalse(settings.tts_adapter_row.isHidden())
+        with self.assertRaisesRegex(ValueError, '绝对路径'):
+            settings.validate_tts_adapter(dict(payload, adapter='relative.py'))
+        self.assertEqual(settings.tts_values()['adapter'], str(adapter))
+
+        def run_test(dialog):
+            run = next(button for button in dialog.findChildren(module.QPushButton) if button.text() == '运行测试')
+            play = next(button for button in dialog.findChildren(module.QPushButton) if button.text() == '播放音频')
+            self.assertFalse(play.isEnabled())
+            run.click()
+            self.pump_until(lambda: any('测试成功' in label.text() for label in dialog.findChildren(module.QLabel)),
+                            timeout=3)
+            self.assertTrue(any('1.00 秒' in label.text() for label in dialog.findChildren(module.QLabel)))
+            self.assertTrue(play.isEnabled())
+            play.click()
+            player.play_file_with_caller.assert_called_once()
+            self.assertTrue(Path(player.play_file_with_caller.call_args.args[0]).is_file())
+        player = Mock()
+        with patch.dict(sys.modules, {'aqt.sound': types.SimpleNamespace(av_player=player)}), \
+                patch.object(module.QDialog, 'exec', run_test):
+            settings.test_tts_adapter()
+        module.config.data = {}
+        with patch.object(module.config, 'update', side_effect=module.config.data.update):
+            settings.accept()
+        query = self.load('query.common')
+        result, count, _ = query.query_flds(note, mappings=[
+            {'word_checked': True},
+            {'dict_unique': 'tts:' + settings.tts_current, 'ai_prompt': '{{Word}}{{sound：Word}}'},
+        ])
+        self.assertEqual(result.errors, [])
+        self.assertEqual(count, 1)
+        value = result[1]['result']
+        self.assertRegex(value, r'^Hello from FastCard Maker\.\[sound:fastcm\d+_\d{6}\.wav\]$')
+        media = Path(module.mw.pm.profileFolder()) / 'collection.media'
+        self.assertEqual(module.tts_runtime.wav_duration(media / value.split('[sound:')[1][:-1]), 1)
+        note.fields[:] = ['Different source text', 'Hello from FastCard Maker.', '']
+        voice = 'tts:' + settings.tts_current
+        result, count, _ = query.query_flds(note, mappings=[
+            {'word_checked': True}, {'dict_unique': voice}, {'dict_unique': voice},
+        ])
+        self.assertEqual(count, 1)
+        self.assertTrue(result[1]['result'].startswith('Hello from FastCard Maker.[sound:'))
+        self.assertNotIn(2, result)
+        self.assertIn('语音朗读字段为空：Example', result.errors[0])
+
+        adapter.write_text(
+            "import json, sys, wave\n"
+            "request = json.load(sys.stdin)\n"
+            "assert set(request) == {'text', 'output_path'}\n"
+            "assert request['text'] == 'Hello from FastCard Maker.'\n"
+            "with wave.open(request['output_path'], 'wb') as audio:\n"
+            "    audio.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))\n"
+            "    audio.writeframes(bytes(320))\n",
+            encoding='utf-8',
+        )
+        settings.add_tts_profile('custom', {'python': sys.executable, 'adapter': str(adapter)})
+        with patch.object(module.config, 'update', side_effect=module.config.data.update):
+            self.assertIsNot(settings.save(), False)
+        result, count, _ = query.query_flds(note, mappings=[
+            {'word_checked': True}, {'dict_unique': 'tts:' + settings.tts_current},
+        ])
+        self.assertEqual(result.errors, [])
+        self.assertEqual(count, 1)
+        wav = result[1]['result'].split('[sound:')[1][:-1]
+        self.assertEqual(module.tts_runtime.wav_duration(media / wav), 0.01)
+
+    def test_tts_script_uses_the_output_path_supplied_by_the_plugin(self):
+        _, _, _, note, root = self.background_host(['word', '', 'Example sentence'])
+        runtime = self.load('service.tts_runtime')
+        query = self.load('query.common')
+        adapter = Path(root.pm.profileFolder()) / 'synthesize.py'
+        adapter.write_text(
+            "from pathlib import Path\n"
+            "import wave\n"
+            "def fastcm_tts(txt, path):\n"
+            "    assert txt == 'Example sentence'\n"
+            "    assert isinstance(path, str) and Path(path).is_absolute()\n"
+            "    with wave.open(path, 'wb') as wav:\n"
+            "        wav.setparams((1, 2, 16000, 0, 'NONE', ''))\n"
+            "        wav.writeframes(bytes(640))\n"
+            "    return path\n",
+            encoding='utf-8',
+        )
+        profile = {'id': 'functions', 'provider': 'custom', 'connection': 'local',
+                   'python': sys.executable, 'adapter': str(adapter)}
+        self.host.config.data = {'tts_settings': {'profiles': [profile]}}
+        results, count, _ = query.query_flds(note, mappings=[
+            {'word_checked': True}, {'ignore': True}, {'dict_unique': 'tts:functions'},
+        ])
+        self.assertEqual(results.errors, [])
+        self.assertEqual(count, 1)
+        filename = results[2]['result'].split('[sound:')[1][:-1]
+        self.assertEqual(runtime.wav_duration(adapter.parent / 'collection.media' / filename), 0.02)
+        adapter.write_text("def fastcm_tts(txt, path):\n    return 'different.wav'\n", encoding='utf-8')
+        results, count, _ = query.query_flds(note, mappings=[
+            {'word_checked': True}, {'ignore': True}, {'dict_unique': 'tts:functions'},
+        ])
+        self.assertEqual(count, 0)
+        self.assertIn('必须返回插件传入的音频路径', results.errors[0])
+        profile['audio_format'] = 'mp3'
+        adapter.write_text(
+            "from pathlib import Path\n"
+            "def fastcm_tts(txt, path):\n"
+            "    assert path.endswith('.mp3')\n"
+            "    Path(path).write_bytes(bytes.fromhex('fffb90c4') + bytes(413))\n"
+            "    return Path(path)\n",
+            encoding='utf-8',
+        )
+        results, count, _ = query.query_flds(note, mappings=[
+            {'word_checked': True}, {'ignore': True}, {'dict_unique': 'tts:functions'},
+        ])
+        self.assertEqual(results.errors, [])
+        self.assertEqual(count, 1)
+        filename = results[2]['result'].split('[sound:')[1][:-1]
+        self.assertTrue(filename.endswith('.mp3'))
+        self.assertTrue((adapter.parent / 'collection.media' / filename).is_file())
+
+    def test_tts_pasted_code_is_saved_as_a_local_script(self):
+        _, _, _, note, root = self.background_host(['word', '', 'Example sentence'])
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        module = self.load('gui.setting')
+        module.config.data = {}
+        dialog = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(dialog)
+        dialog.add_tts_profile('custom', {'python': sys.executable})
+        dialog.tts_script_source.setCurrentIndex(dialog.tts_script_source.findData('code'))
+        code = (
+            "import wave\n"
+            "def fastcm_tts(txt, path):\n"
+            "    assert txt == 'Example sentence'\n"
+            "    with wave.open(path, 'wb') as wav:\n"
+            "        wav.setparams((1, 2, 16000, 0, 'NONE', ''))\n"
+            "        wav.writeframes(bytes(320))\n"
+            "    return path\n"
+        )
+        dialog.tts_adapter_code.setPlainText(code)
+        with patch.object(module.config, 'update', side_effect=module.config.data.update):
+            self.assertIsNot(dialog.save(), False)
+        profile = next(p for p in module.config.data['tts_settings']['profiles'] if p['id'] == dialog.tts_current)
+        filename = profile['adapter_file']
+        saved = Path(root.pm.profileFolder()) / 'fastcm' / 'tts' / 'scripts' / filename
+        self.assertEqual(saved.read_text(encoding='utf-8'), code)
+        self.assertNotIn('def fastcm_tts', json.dumps(module.config.data))
+        self.assertEqual(module.tts_runtime.command(profile)[-1], str(saved))
+        reopened = module.SettingDialog(None, tts_only=True)
+        self.widgets.append(reopened)
+        self.assertEqual(reopened.tts_script_source.currentData(), 'code')
+        self.assertEqual(reopened.tts_adapter_code.toPlainText(), code)
+        results, count, _ = self.load('query.common').query_flds(note, mappings=[
+            {'word_checked': True}, {'ignore': True}, {'dict_unique': 'tts:' + profile['id']},
+        ])
+        self.assertEqual(results.errors, [])
+        self.assertEqual(count, 1)
+        self.assertIn('[sound:', results[2]['result'])
+
+    def test_tts_transfer_checks_paths_and_includes_optional_content(self):
+        self.background_host()
+        transfer = self.load('service.tts_transfer')
+        folder = Path(self.host.mw.pm.profileFolder())
+        script = folder / 'adapter.py'
+        script.write_text('def fastcm_tts(txt, path):\n    return path\n', encoding='utf-8')
+        cloud = {'id': 'cloud', 'name': 'Cloud', 'provider': 'dashscope', 'connection': 'service'}
+        local = {'id': 'local', 'name': 'Local', 'provider': 'custom', 'connection': 'local',
+                 'adapter': str(script), 'model': 'Qwen/model', 'voice': 'Vivian',
+                 'python': str(folder / 'missing-python.exe'),
+                 'parameters': {'load': {'cache_dir': r'Z:\missing\models', 'api_key': 'parameter-secret'},
+                                'endpoint': 'https://example.test'}}
+        bare = transfer.build([cloud, local], {}, {}, include_keys=False, include_scripts=False)
+        self.assertNotIn('credentials', bare['profiles'][0])
+        self.assertNotIn('script', bare['profiles'][1])
+        self.assertNotIn('parameter-secret', json.dumps(bare))
+        self.assertEqual(transfer._path_style(r'\\server\share\voice.wav'), 'windows')
+        self.assertEqual(transfer._path_style('Z:models/voice.wav'), 'drive-relative')
+        self.assertEqual(transfer._path_style('/opt/tts/models'), 'posix')
+        self.assertEqual(transfer._path_style('Qwen/model'), '')
+        issues = transfer.path_issues([local])
+        self.assertEqual([item['field'] for item in issues], ['python', 'parameters.load.cache_dir'])
+        bundle = transfer.build([cloud, local], {'cloud': {'key': 'fake-key'}}, {},
+                                include_keys=True, include_scripts=True)
+        records = transfer.parse(bundle)
+        self.assertEqual(records[0]['credentials'], {'key': 'fake-key'})
+        self.assertEqual(records[1]['script'], script.read_text(encoding='utf-8'))
+        self.assertNotIn('adapter_file', records[1]['profile'])
+
+        dictionary = folder / 'missing.mdx'
+        issues = transfer.settings_path_issues(
+            {'dirs': [str(folder)], 'dicts': {'a': {'mdx_path': str(dictionary), 'script_file': 'binding.py'}}},
+            [('binding.py', f'DICT_PATH = {str(dictionary)!r}\nurl_parts = ("/", "/{{}}/", "/%s/")')],
+        )
+        self.assertEqual({item['field'] for item in issues}, {'dicts.a.mdx_path', '脚本第 1 行'})
+
+    def test_global_transfer_uses_general_settings_and_restores_tts_scripts(self):
+        self.background_host()
+        sys.modules.pop(support.PACKAGE + '.gui.setting', None)
+        module = self.load('gui.setting')
+        module.config.data = {'tts_settings': {'profiles': []}}
+        module.config.media_dir = str(Path(self.host.mw.pm.profileFolder()) / 'collection.media')
+        dialog = module.SettingDialog(None)
+        tts = module.SettingDialog(None, tts_only=True)
+        self.widgets.extend((dialog, tts))
+        self.assertFalse(any(button.text() in ('导入配置', '导出配置')
+                             for button in tts.findChildren(self.qt.QAbstractButton)))
+        file = Path(self.host.mw.pm.profileFolder()) / 'transfer.json'
+        ident = '7' * 32
+        script = 'def fastcm_tts(txt, path):\n    return path\n'
+        file.write_text(json.dumps({
+            'format': 'fastcm-tts', 'version': 1, 'profiles': [{
+                'id': ident, 'script': script,
+                'profile': {'name': 'Imported script', 'provider': 'custom', 'connection': 'local',
+                            'python': str(file.with_name('missing-python.exe'))},
+            }]
+        }), encoding='utf-8')
+        with patch.object(module.QFileDialog, 'getOpenFileName', return_value=(str(file), '')), \
+                patch.object(dialog, 'show_path_report', return_value=True) as report, \
+                patch.object(module.QMessageBox, 'information'), \
+                patch.object(module.config, 'import_settings', create=True) as applied:
+            dialog.read_configuration()
+        self.assertEqual(report.call_args.args[2][0]['reason'], 'missing-file')
+        settings = applied.call_args.kwargs['local_values']['tts_settings']
+        self.assertEqual(settings['profiles'][0]['id'], ident)
+        saved = module.tts_runtime.managed_script_path(ident + '.py')
+        self.assertEqual(saved.read_text(encoding='utf-8'), script)
+
+    def test_global_export_and_import_keep_manual_keys_and_scripts_out_of_media_backup(self):
+        self.background_host()
+        transfer = self.load('service.settings_transfer')
+        folder = Path(self.host.mw.pm.profileFolder())
+        ai = {'profiles': [{'id': 'test', 'name': 'Test AI', 'model': 'test-model',
+                            'base_url': 'https://example.test/v1/responses'}], 'keys': {'test': 'test-secret'}}
+        data = {'ai_send_mode': 'note', 'dirs': [str(folder)], 'dicts': {
+            'word': {'enabled': True, 'mdx_path': str(folder / 'words.mdx')},
+        }}
+        self.host.config.data = data
+        scripts = {'my_dictionary.py': {'source': '# local test script\n'}}
+        exported = transfer.build(data, ai, scripts, include_keys=True, include_scripts=True)
+        restored = transfer.parse(exported, {})
+        self.assertEqual(restored['paths']['dirs'], [str(folder)])
+        self.assertIn('words.mdx', exported['path_checks'][0]['path'])
+        self.assertNotIn('test-secret', json.dumps(exported['settings']))
+        with patch.object(transfer.credentials, 'read', return_value='existing-key'), \
+                patch.object(transfer.credentials, 'write') as write, \
+                patch.object(self.host.config, 'import_settings', create=True) as apply:
+            transfer.apply(restored, self.host.config, 'manual')
+        self.assertEqual(write.call_args.args[1], 'test-secret')
+        self.assertNotIn('test-secret', json.dumps(apply.call_args.args[0]))
+        self.assertEqual(apply.call_args.args[0]['backup_mode'], 'manual')
+        self.assertEqual((transfer.script_directory() / 'my_dictionary.py').read_text(), '# local test script\n')
+
+    def test_tts_uses_its_own_progress_and_does_not_skip_plain_text(self):
+        background, _, _, note, _ = self.background_host(['word', '', 'Example sentence'])
+        worker = self.load('query.common')
+        mappings = [
+            {'word_checked': True},
+            {'ignore': True},
+            {'dict_unique': 'tts:test', 'skip_valued': True,
+             'ai_prompt': '{{Example}}{{sound:Example}}'},
+        ]
+        self.host.config.data = {}
+        with patch.object(worker, 'render_field', return_value='Example sentence[sound:sample.wav]') as synthesize:
+            job = background.QueryJob([note], flush=False, mappings=mappings, model=note.note_type())
+            job.silent = True
+            self.assertEqual(job.window.dictionary.total, 0)
+            self.assertEqual(job.window.audio.total, 1)
+            job.start()
+            self.pump_until(lambda: job.done)
+            synthesize.assert_called_once()
+        self.assertEqual(note.fields[2], 'Example sentence[sound:sample.wav]')
 
     def test_options_remembers_viewed_tab_without_changing_query_default(self):
         dialog = self.dialog()

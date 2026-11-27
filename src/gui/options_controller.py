@@ -13,6 +13,7 @@ from aqt.qt import QApplication, QMessageBox  # 新增引入 Qt 组件
 from aqt.utils import showWarning
 from .progress import ProgressWindow
 from ..service.ai_config import profile_choices, is_ai
+from ..service.tts_runtime import tts_choices
 from ..translations import text as tr
 
 _CACHE = {}
@@ -66,6 +67,7 @@ class OptionsController:
             if service.get('path'):
                 service['status'] = LocalService.get_db_status(service['path'])
         cached['ai'] = profile_choices()
+        cached['tts'] = tts_choices(config)
         self.dict_services = cached
         return cached
 
@@ -83,7 +85,7 @@ class OptionsController:
         key = self._cache_key()
         token = profile_token()
         enabled = deepcopy(config.dicts)
-        services = {'local': [], 'web': [], 'ai': profile_choices()}
+        services = {'local': [], 'web': [], 'ai': profile_choices(), 'tts': tts_choices(config)}
         local = [factory for factory in list(service_manager.local_services)
                  if enabled.get(factory.__unique__, {}).get('enabled', False)]
         web = [factory for factory in list(service_manager.web_services)

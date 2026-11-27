@@ -709,12 +709,13 @@ class AITests(unittest.TestCase):
         self.profile.pop('retries')
         self.settings.save_profiles([self.profile], {})
         saved = self.settings.profiles()[0]
-        self.assertEqual((saved['connect_timeout'], saved['retries']), (10, 2))
+        self.assertEqual((saved['connect_timeout'], saved['retries']), (60, 2))
         self.profile.update(connect_timeout=7, retries=0)
         self.settings.save_profiles([self.profile], {})
         saved = self.settings.profiles()[0]
         self.assertEqual((saved['connect_timeout'], saved['retries']), (7, 0))
-        for key, values in (('connect_timeout', (0, 61, True, 1.5, '10')),
+        self.settings.validate_profile(dict(self.profile, timeout=9999, connect_timeout=9999))
+        for key, values in (('connect_timeout', (0, 10000, True, 1.5, '10')),
                             ('retries', (-1, 6, True, 1.5, '2'))):
             for value in values:
                 with self.assertRaises(ValueError):

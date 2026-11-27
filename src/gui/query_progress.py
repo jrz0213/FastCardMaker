@@ -7,20 +7,19 @@ from ..translations import text as tr
 class QueryProgressWindow(QDialog):
     background_requested = pyqtSignal()
 
-    def __init__(self, dictionary_total, ai_total, rate, parent=None, show_window=True):
+    def __init__(self, dictionary_total, ai_total, rate, parent=None, show_window=True, audio_total=0):
         if not isinstance(parent, QWidget):
             parent = QApplication.activeWindow()
         super().__init__(parent)
-        self.setWindowTitle('FastCM - ' + tr('词典与 AI 查询'))
+        self.setWindowTitle('FastCM - ' + tr('查询进度'))
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.setMinimumWidth(440)
         layout = QVBoxLayout(self)
-        self.dictionary = ProgressLane(self, tr('词典查询'), dictionary_total)
+        self.dictionary = ProgressLane(self, tr('例句与词典查询'), dictionary_total)
         self.ai = ProgressLane(self, tr('AI 查询'), ai_total, rate)
-        for lane in (self.dictionary, self.ai):
+        self.audio = ProgressLane(self, tr('音频合成'), audio_total)
+        for lane in (self.ai, self.dictionary, self.audio):
             layout.addWidget(lane.group)
-        self.dictionary.group.setVisible(dictionary_total > 0)
-        self.ai.group.setVisible(ai_total > 0)
         self.write_status = QLabel(tr('正在核对编辑器并保存结果…'))
         self.write_status.setWordWrap(True)
         self.write_status.hide()
@@ -37,8 +36,9 @@ class QueryProgressWindow(QDialog):
             self.show()
 
     def cancel_all(self):
-        self.dictionary.cancel()
-        self.ai.cancel()
+        for lane in (self.ai, self.dictionary, self.audio):
+            if lane.total:
+                lane.cancel()
         self.cancel_button.setText(tr('正在取消…'))
         self.cancel_button.setEnabled(False)
 
@@ -76,6 +76,7 @@ class ProgressLane:
 
     def start(self, **kwargs):
         self.total = kwargs.get('max', self.total)
+        self.bar.setRange(0, max(1, self.total))
 
     def cancel(self):
         if not self.done:
@@ -85,11 +86,16 @@ class ProgressLane:
     def abort(self):
         return self.cancelled
 
-    def update(self, completed, failed):
+    def update(self, completed, failed, skipped=0):
         self.bar.setValue(completed)
         if self.cancelled:
             return
+        if not self.total:
+            self.label.setText(tr('无待处理项'))
+            return
         message = tr('完成：%s / %s · 失败：%s') % (completed, self.total, failed)
+        if skipped:
+            message += tr(' · 跳过 %s 项') % skipped
         if self.rate is not None:
             message += tr(' · 平滑发送：%s 次/分钟') % self.rate
         if self.done:
@@ -104,7 +110,8 @@ class ProgressLane:
         if self.done:
             return
         self.done = True
-        self.label.setText(self.label.text() + tr(' · 已取消' if self.cancelled else ' · 已完成'))
+        if self.total:
+            self.label.setText(self.label.text() + tr(' · 已取消' if self.cancelled else ' · 已完成'))
 
     def update_title(self, title):
         pass

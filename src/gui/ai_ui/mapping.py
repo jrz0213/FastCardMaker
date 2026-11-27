@@ -4,6 +4,7 @@ from ...translations import text as tr
 
 from aqt.qt import *
 from ...service.ai_config import is_ai
+from ...service.tts_runtime import is_tts
 from ..options_widgets import NoScrollComboBox
 
 
@@ -13,6 +14,7 @@ class PromptCombo(NoScrollComboBox):
     def __init__(self, text='', parent=None, source_field=None):
         super().__init__(parent)
         self.source_field = source_field or (lambda: tr('单词'))
+        self.default_template = ''
         self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.setMinimumContentsLength(12)
         self.addItem(tr('填写 AI 提示词…'))
@@ -58,7 +60,7 @@ class PromptCombo(NoScrollComboBox):
 
     def update_preview(self):
         preview = ' '.join(self.toPlainText().split())
-        self.setItemText(0, preview[:100] if preview else tr('填写 AI 提示词…'))
+        self.setItemText(0, (preview or self.default_template or tr('填写 AI 提示词…'))[:100])
 
     def showPopup(self):
         if not self.isEnabled():
@@ -118,7 +120,7 @@ class PromptCombo(NoScrollComboBox):
             self.hidePopup()
 
 
-def prompt_controls(combo, field_combo, saved_prompt, parent):
+def prompt_controls(combo, field_combo, saved_prompt, parent, field_name):
     def source_field():
         for row in parent._options:
             if row['word_check_btn'].isChecked():
@@ -133,7 +135,15 @@ def prompt_controls(combo, field_combo, saved_prompt, parent):
     # Hidden pages and popup editors must not change the mapping row height.
     stack.setFixedHeight(max(field_combo.minimumHeight(), field_combo.sizeHint().height()))
     def refresh():
-        stack.setCurrentIndex(1 if is_ai(combo.currentData()) else 0)
+        tts = is_tts(combo.currentData())
+        stack.setCurrentIndex(1 if tts or is_ai(combo.currentData()) else 0)
+        editor.templates.setVisible(not tts)
+        editor.default_template = '{{%s}}{{sound:%s}}' % (field_name, field_name) if tts else ''
+        editor.editor.setPlaceholderText(editor.default_template if tts else
+                                         tr('填写提示词，例如：解释 {{单词}} 在 {{例句}} 中的含义'))
+        editor.setToolTip(tr('留空时保留当前字段的文字，并在后面添加该字段的音频。') if tts else
+                          tr('点击展开编辑；使用 {{字段名}} 引用普通字段，不能引用 AI 输出字段。'))
+        editor.update_preview()
         editor.setEnabled(field_combo.isEnabled())
         if stack.currentIndex() != 1:
             editor.hidePopup()

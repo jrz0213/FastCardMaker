@@ -37,13 +37,15 @@ class ProgressReport(QObject):
         self.job_id = id(job)
         for name in ('token', 'total', 'completed', 'failed', 'conflicts'):
             setattr(self, name, getattr(job, name))
-        self.cancelled = job.cancelled or job.dictionary.cancelled or job.ai.was_cancelled
+        self.cancelled = job.cancelled or job.dictionary.cancelled or job.audio.cancelled or job.ai.was_cancelled
         self.is_background = getattr(job, 'is_background', False)
         self.done, self.writing, self.write_queue = True, False, ()
         self.elapsed_seconds = int(time.monotonic() - job.started_at)
         self.timings = getattr(job, 'timings', {})
         self.dictionary_fields, self.ai_fields = job.dictionary.fields, job.ai.updated_fields
-        self.errors = list(job.dictionary.errors) + list(job.ai.errors) + list(job.ai.validation_errors) + list(job.notices)
+        self.audio_fields, self.audio_skips = job.audio.fields, job.audio.skips
+        self.errors = (list(job.dictionary.errors) + list(job.audio.errors) + list(job.ai.errors) +
+                       list(job.ai.validation_errors) + list(job.notices))
         self.window = None
 
     def cancel(self):
@@ -62,7 +64,9 @@ class ProgressReport(QObject):
             text.setReadOnly(True)
             text.setPlainText(tr('更新进度：%s / %s · 失败：%s · 冲突跳过：%s') %
                               (self.completed, self.total, self.failed, self.conflicts) + '\n' +
-                              tr('已写入：词典 %s 个字段 · AI %s 个字段') % (self.dictionary_fields, self.ai_fields) + '\n\n' +
+                              tr('已写入：词典 %s 个字段 · AI %s 个字段') % (self.dictionary_fields, self.ai_fields) +
+                              tr(' · 音频 %s 个字段') % self.audio_fields +
+                              (tr(' · 跳过 %s 项') % self.audio_skips if self.audio_skips else '') + '\n\n' +
                               ('\n'.join(self.errors) or tr('没有错误。')))
             if self.timings:
                 text.appendPlainText('\n' + tr('耗时：查询 %s 秒 · 等待缓存 %s 秒 · 保存 %s 秒 · 清理缓存 %s 秒 · 刷新通知 %s 秒') %
@@ -197,8 +201,10 @@ class TaskProgress(QWidget):
         message += tr(' · 用时 %s 秒') % elapsed
         if job.done:
             message += '\n' + tr('已写入：词典 %s 个字段 · AI %s 个字段') % (job.dictionary_fields, job.ai_fields)
+            message += tr(' · 音频 %s 个字段') % job.audio_fields
         elif hasattr(job, 'dictionary') and hasattr(job, 'ai'):
             message += '\n' + tr('已写入：词典 %s 个字段 · AI %s 个字段') % (job.dictionary.fields, job.ai.updated_fields)
+            message += tr(' · 音频 %s 个字段') % job.audio.fields
         self.label.setText(message)
         self.label.setMinimumHeight(max(
             self.label.fontMetrics().height() * (message.count('\n') + 1),

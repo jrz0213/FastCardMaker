@@ -9,6 +9,7 @@ from ..context import config
 from ..utils.media import profile_token
 from ..utils.logger import logger
 from ..service.ai_config import is_ai
+from ..service.tts_runtime import is_tts, tts_choices
 
 MAX_BATCH = 100
 MAX_ATTEMPTS = 3
@@ -29,6 +30,7 @@ def starred_mappings(model):
     fields = deepcopy(choice if isinstance(choice, list) else choice.get('fields', []))
     positions = {field['name']: i for i, field in enumerate(model['flds'])}
     normalized = []
+    tts_profiles = {item['unique'] for item in tts_choices(config)}
     for index, name in enumerate(positions):
         mapping = next((item for item in fields if item.get('fld_name') == name), None)
         if mapping is None and index < len(fields) and not fields[index].get('fld_name'):
@@ -36,7 +38,8 @@ def starred_mappings(model):
         mapping = deepcopy(mapping or {'ignore': True})
         mapping.update(fld_name=name, fld_ord=index, skip_valued=True)
         unique = mapping.get('dict_unique')
-        if unique and not is_ai(unique) and not config.dicts.get(unique, {}).get('enabled', False):
+        enabled = unique in tts_profiles if is_tts(unique) else config.dicts.get(unique, {}).get('enabled', False)
+        if unique and not is_ai(unique) and not enabled:
             mapping['ignore'] = True
         normalized.append(mapping)
     if not any(item.get('word_checked') for item in normalized):

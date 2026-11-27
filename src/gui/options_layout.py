@@ -107,6 +107,8 @@ def build_options_layout(self, s):
 
     ai_btn = QPushButton(tr('AI 设置'))
     ai_btn.clicked.connect(self.show_ai_settings)
+    tts_btn = QPushButton(tr('TTS 配置'))
+    tts_btn.clicked.connect(self.show_tts_settings)
     refresh_btn = QPushButton(tr('重新检测词典'))
     refresh_btn.setToolTip(tr('重新扫描词典和脚本，并重试初始化失败的本地词典；不会更新卡片字段。'))
     refresh_btn.clicked.connect(self.refresh_sources)
@@ -114,7 +116,7 @@ def build_options_layout(self, s):
     self.main_layout.addLayout(top_layout)
     actions = QWidget()
     action_layout = FlowLayout(actions)
-    for btn in [ai_btn, dm_btn, refresh_btn]:
+    for btn in [ai_btn, tts_btn, dm_btn, refresh_btn]:
         btn.setStyleSheet(top_btn_style)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         action_layout.addWidget(btn)

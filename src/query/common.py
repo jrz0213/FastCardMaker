@@ -21,6 +21,7 @@ from ..translations import text as tr
 # 引入全局日志对象
 from ..utils.logger import logger
 from ..service.ai_config import is_ai
+from ..service.tts_runtime import has_audio, is_tts, render_field
 from ..service.ai import query_ai
 from ..service.ai_validation import validate_ai_references
 
@@ -183,7 +184,7 @@ def add_to_tmpl(note, **kwargs):
         note.note_type()['tmpls'][0]['afmt'] = afmt
 
 
-def query_flds(note, fileds=None, cancelled=None, include_ai=True, mappings=None):
+def query_flds(note, fileds=None, cancelled=None, include_ai=True, mappings=None, source_kind=None):
     """
     Query fields of single note
     """
@@ -191,7 +192,9 @@ def query_flds(note, fileds=None, cancelled=None, include_ai=True, mappings=None
     word_ord, word, maps = inspect_note(note, mappings)
     has_ai = include_ai and any(is_ai(item.get('dict_unique')) and not item.get('ignore', False)
                  for item in maps)
-    if not word and not has_ai:
+    has_tts = source_kind != 'dictionary' and any(
+        is_tts(item.get('dict_unique')) and not item.get('ignore', False) for item in maps)
+    if not word and not (has_ai or has_tts):
         raise InvalidWordException
 
     settings = getattr(note, '_query_settings', None) or config
@@ -202,6 +205,7 @@ def query_flds(note, fileds=None, cancelled=None, include_ai=True, mappings=None
 
     groups = {}
     ai_tasks = []
+    tts_tasks = []
     field_values = dict(zip((field['name'] for field in note.note_type()['flds']), note.fields))
     for index, each in enumerate(maps):
         target = each.get('fld_ord', index)
@@ -215,12 +219,18 @@ def query_flds(note, fileds=None, cancelled=None, include_ai=True, mappings=None
             continue
         if fileds is not None and target not in fileds:
             continue
-        if each.get('skip_valued', False) and note.fields[target]:
-            continue
         unique = str(each.get('dict_unique') or '').strip()
+        tts = is_tts(unique)
+        if (source_kind == 'audio' and not tts) or (source_kind == 'dictionary' and tts):
+            continue
+        existing = note.fields[target]
+        if each.get('skip_valued', False) and (has_audio(existing) if tts else existing):
+            continue
         if is_ai(unique):
             if include_ai:
                 ai_tasks.append((target, each))
+        elif tts:
+            tts_tasks.append((target, each))
         elif word and unique and each.get('dict_fld_ord', -1) != -1:
             groups.setdefault(unique, []).append((target, each))
 
@@ -287,6 +297,21 @@ def query_flds(note, fileds=None, cancelled=None, include_ai=True, mappings=None
         finally:
             service_pool.put(service)
 
+    names = list(field_values)
+    for target, mapping in tts_tasks:
+        if stopped():
+            break
+        try:
+            value = render_field(config, mapping['dict_unique'], mapping.get('ai_prompt', ''),
+                                 field_values, names[target], stopped)
+            if value is not None and not stopped():
+                result[target] = QueryResult(result=value)
+                success_num += 1
+        except (OSError, ValueError) as error:
+            result.errors.append(tr('笔记 %s · 字段 %s · %s') %
+                                 (getattr(note, 'id', None) or '-', names[target], error))
+            logger.warning('TTS field failed: note=%s error=%s', getattr(note, 'id', None), type(error).__name__)
+
     for target, mapping in ai_tasks:
         if stopped():
             break
@@ -297,7 +322,7 @@ def query_flds(note, fileds=None, cancelled=None, include_ai=True, mappings=None
         except Exception as error:
             logger.warning('AI field failed: %s', error)
 
-    return result, -1 if not groups and not ai_tasks else success_num, missed_css
+    return result, -1 if not groups and not ai_tasks and not tts_tasks else success_num, missed_css
 
 
 class FieldResults(defaultdict):

@@ -24,6 +24,8 @@ PROFILE_FIELDS = ('id', 'name', 'provider', 'base_url', 'mode', 'model', 'interf
                   'skill', 'skill_role', 'responses_store', 'send_mode', 'parameters', 'endpoint_url')
 _session_keys = {}
 _key_lock = RLock()
+DEFAULT_CONNECT_TIMEOUT = 60
+MAX_TIMEOUT = 9999
 
 
 def new_profile(provider='custom'):
@@ -31,7 +33,7 @@ def new_profile(provider='custom'):
     return dict(id=uuid4().hex, name=name, provider=provider, base_url=address,
                 mode=mode, model='', temperature=1,
                 reasoning='none', timeout=600, skill='', skill_role='', responses_store=False,
-                send_mode='field', connect_timeout=10, retries=2, endpoint_url=True,
+                send_mode='field', connect_timeout=DEFAULT_CONNECT_TIMEOUT, retries=2, endpoint_url=True,
                 parameters=parameter_defaults(provider, mode))
 
 
@@ -102,11 +104,12 @@ def validate_profile(item):
     from .parameters import protocol
     protocol(item)
     parameters_for(item)
-    if type(item.get('connect_timeout', 10)) is not int or not 1 <= item.get('connect_timeout', 10) <= 60:
-        raise ValueError(tr('连接超时应为 1 到 60 秒。'))
+    connect_timeout = item.get('connect_timeout', DEFAULT_CONNECT_TIMEOUT)
+    if type(connect_timeout) is not int or not 1 <= connect_timeout <= MAX_TIMEOUT:
+        raise ValueError(tr('连接超时应为 1 到 %s 秒。') % MAX_TIMEOUT)
     if type(item.get('retries', 2)) is not int or not 0 <= item.get('retries', 2) <= 5:
         raise ValueError(tr('自动重试次数应为 0 到 5。'))
-    if not 1 <= int(item.get('timeout', 600)) <= 600:
+    if not 1 <= int(item.get('timeout', 600)) <= MAX_TIMEOUT:
         raise ValueError(tr('请求超时超出允许范围。'))
     if not isinstance(item.get('skill', ''), str):
         raise ValueError(tr('Skill 应为文本。'))
@@ -123,7 +126,7 @@ def save_profiles(items, keys, requests_per_minute=None):
     for item in items:
         validate_profile(item)
         defaults = dict(skill='', skill_role='', responses_store=False, send_mode='field',
-                        connect_timeout=10, retries=2)
+                        connect_timeout=DEFAULT_CONNECT_TIMEOUT, retries=2)
         saved = {key: item.get(key, defaults.get(key)) for key in PROFILE_FIELDS if key not in ('temperature', 'reasoning')}
         saved['parameters'] = parameters_for(item)
         from .parameters import protocol
@@ -163,7 +166,7 @@ def transport_settings():
     old = next(iter(stored.get('profiles', [])), {})
     values = stored.get('transport', old)
     return {key: values.get(key, default) for key, default in
-            (('timeout', 600), ('connect_timeout', 10), ('retries', 2))}
+            (('timeout', 600), ('connect_timeout', DEFAULT_CONNECT_TIMEOUT), ('retries', 2))}
 
 
 def save_transport(rate, timeout, connect_timeout, retries, backup_api_keys=None):

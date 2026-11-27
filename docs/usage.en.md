@@ -177,3 +177,13 @@ In automatic mode, differing local and backup scripts appear in a file list. Cho
 Each side shows file size. **Open** displays read-only source without executing it. Choosing a missing side deletes that file, with confirmation. Close the window to leave choices unapplied.
 
 To undo a script change, click **Restore old script**, select a version by filename and deletion time, then **Restore** or **Open** to inspect it first. **Recycled scripts stay on this device, are excluded from backups and sync, and are cleaned up after seven days.** A restored version participates in backup only after becoming the current script.
+
+## Local text-to-speech
+
+Open **TTS settings**, add a local TTS profile, and enter the Qwen3-TTS model directory or model ID, Python executable, device, and voice. For a Base model, provide a reference audio path and its transcript in `parameters.generate.ref_text`. Set loading precision in `parameters.load.dtype`, for example `bfloat16`. Run the speech test and play the result.
+
+Select the TTS profile as a field source. An empty template reads the current field and appends audio. Alternatively, use `{{Example}}{{sound:Example}}`, or `{{sound:Word}}` in a separate field. Audio is stored in Anki's collection.media directory and follows media synchronization.
+
+Script mode accepts a Python file or pasted code. Implement `fastcm_tts(txt, path)`, write WAV or MP3 audio at the supplied absolute path, and return that path. The script manages model loading and synthesis. Pasted scripts are stored in the current Anki profile.
+
+Use **General settings → Configuration storage** to import or export settings. API credentials and local scripts can be included explicitly. Exported credentials are plain text. Path checks identify missing local files.

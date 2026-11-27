@@ -222,6 +222,8 @@ class OptionsDialog(Dialog):
             return
         if self.sender() is not None and self.sender() is not self.loader_thread:
             return
+        from ..service.tts_runtime import tts_choices
+        dict_services['tts'] = tts_choices(config)
         self._loading = False
         self.dict_services = dict_services
         self.controller.dict_services = dict_services
@@ -486,6 +488,16 @@ class OptionsDialog(Dialog):
         dialog = AISettingsDialog(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.dict_services['ai'] = profile_choices()
+            for tab in self.tabs:
+                tab.refresh_dict_combos(self.dict_services)
+        dialog.deleteLater()
+
+    def show_tts_settings(self):
+        from .setting import SettingDialog
+        from ..service.tts_runtime import tts_choices
+        dialog = SettingDialog(self, tr('TTS 配置'), tts_only=True)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.dict_services['tts'] = tts_choices(config)
             for tab in self.tabs:
                 tab.refresh_dict_combos(self.dict_services)
         dialog.deleteLater()

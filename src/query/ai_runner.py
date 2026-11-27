@@ -256,7 +256,9 @@ class AIQueryRunner:
                             (self.failed, '\n'.join(lines)))
 
 
-def dictionary_notes(notes, fields=None, mappings=None):
+def dictionary_notes(notes, fields=None, mappings=None, source_kind=None):
+    from ..service.tts_runtime import is_tts
+
     result = []
     for note in notes:
         source, _, maps = inspect_note(note) if mappings is None else (
@@ -264,6 +266,9 @@ def dictionary_notes(notes, fields=None, mappings=None):
         for index, item in enumerate(maps):
             target = item.get('fld_ord', index)
             if index == source or item.get('ignore', False) or not item.get('dict_unique') or is_ai(item['dict_unique']):
+                continue
+            tts = is_tts(item['dict_unique'])
+            if (source_kind == 'audio' and not tts) or (source_kind == 'dictionary' and tts):
                 continue
             if fields is None or target in fields:
                 result.append(note)

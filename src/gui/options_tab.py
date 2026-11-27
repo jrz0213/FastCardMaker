@@ -85,11 +85,11 @@ class TabContent(QScrollArea):
         self.dicts_layout.addWidget(self.ignore_all_check_btn, 0, 1)
         self.ignore_all_check_btn.clicked.connect(self.ignore_all_check_changed)
 
-        lbl_dict = QLabel(tr('内容来源（AI / 词典）'))
+        lbl_dict = QLabel(tr('内容来源（AI / TTS / 词典）'))
         lbl_dict.setFont(header_font)
         self.dicts_layout.addWidget(lbl_dict, 0, 2)
 
-        lbl_extract = QLabel(tr('数据项 / 提示词'))
+        lbl_extract = QLabel(tr('数据项 / 提示词 / 语音模板'))
         lbl_extract.setFont(header_font)
         self.dicts_layout.addWidget(lbl_extract, 0, 3)
 

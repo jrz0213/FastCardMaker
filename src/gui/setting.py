@@ -1,8 +1,12 @@
 # -*- coding:utf-8 -*-
 """Small settings tabs; global AI styling is applied by successful query writes."""
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Event
 from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
 from aqt import mw
 from aqt.qt import *
 from ..context import config
@@ -12,16 +16,38 @@ from ..i18n import languages
 from ..utils.ai_format import DEFAULT_CSS, global_css, rules
 from .base import Dialog
 from .help_widgets import with_help
-from ..service.ai_config import ai_send_rate, transport_settings, save_transport
+from ..service.ai_config import DEFAULT_CONNECT_TIMEOUT, MAX_TIMEOUT, ai_send_rate, transport_settings, save_transport
+from ..service.ai_support.parameters import parse_parameters
+from ..service import tts_cloud, tts_runtime, tts_transfer
+
+
+TTS_WEB_PRESETS = tts_cloud.PRESETS
+QWEN_LOCAL = '本地 TTS'
+TTS_SCRIPT_HELP = (
+    '用 def 定义 fastcm_tts(txt, path)。\n'
+    'txt 是要朗读的文字，path 是插件指定的绝对文件路径，两者都是字符串。\n'
+    '按 path 的扩展名写入 PCM WAV 或 MP3，写完后 return path。模型、音色和合成过程由脚本决定。'
+)
 
 
 class SettingDialog(Dialog):
-    def __init__(self, parent, title=None):
+    def __init__(self, parent, title=None, tts_only=False):
         super().__init__(parent, title or _('SETTINGS'))
+        self.tts_only = tts_only
         self.resize(700, 650)
         outer = QVBoxLayout(self)
         tabs = self.settings_tabs = QTabWidget()
         outer.addWidget(tabs)
+        if tts_only:
+            self.resize(900, 640)
+            self.tts_tab = tabs.addTab(self.build_tts_page(), tr('语音合成'))
+            tabs.tabBar().hide()
+            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.reject)
+            outer.addWidget(buttons)
+            self.watch_changes(self.widget_values)
+            return
         general = QWidget()
         general_layout = QVBoxLayout(general)
         self.language_combo = QComboBox()
@@ -41,8 +67,8 @@ class SettingDialog(Dialog):
         transport = transport_settings()
         for attr, label, low, high, value in (
             ('ai_rate', tr('每分钟发送数（全局）'), 1, 600, ai_send_rate()),
-            ('ai_timeout', tr('请求超时'), 1, 600, transport['timeout']),
-            ('ai_connect_timeout', tr('连接超时'), 1, 60, transport['connect_timeout']),
+            ('ai_timeout', tr('请求超时'), 1, MAX_TIMEOUT, transport['timeout']),
+            ('ai_connect_timeout', tr('连接超时'), 1, MAX_TIMEOUT, transport['connect_timeout']),
             ('ai_retries', tr('自动重试次数'), 0, 5, transport['retries'])):
             control = QSpinBox()
             control.setRange(low, high)
@@ -58,6 +84,9 @@ class SettingDialog(Dialog):
                     '连接超时：建立网络连接最多等待多久。请求超时：等待服务响应的超时设置。\n\n'
                     '自动重试：限流和临时服务错误时额外尝试的次数，0 表示不重试；密钥或参数错误不重试，网络超时不会盲目重发。'))
             form.addRow(label, control)
+        timeout_help = QLabel(tr('超时设得太短可能降低 AI 请求的完成率。如果 AI 经常出错，可尝试增加连接超时和请求超时。'))
+        timeout_help.setWordWrap(True)
+        form.addRow(timeout_help)
         self.ai_markdown = QCheckBox(tr('解析 Markdown（标题、表格、列表等）'))
         self.ai_markdown.setChecked(bool(getattr(config, 'ai_markdown', True)))
         general_layout.addWidget(self.ai_markdown)
@@ -165,6 +194,9 @@ class SettingDialog(Dialog):
         self.configuration_loaded = False
         from .backup_controls import build_controls
         build_controls(self, auto_layout)
+        check_paths = QPushButton(tr('检查本机路径'))
+        check_paths.clicked.connect(self.check_settings_paths)
+        auto_layout.addWidget(check_paths, 0, Qt.AlignmentFlag.AlignLeft)
         auto_layout.addStretch()
         add_page(automatic, tr('通用设置'))
 
@@ -202,6 +234,591 @@ class SettingDialog(Dialog):
         outer.addWidget(buttons)
         self.watch_changes(self.widget_values)
 
+    def build_tts_page(self):
+        page = QWidget()
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        left = QVBoxLayout()
+        self.tts_profile = QListWidget()
+        self.tts_profile.setAccessibleName(tr('语音配置'))
+        left.addWidget(self.tts_profile, 1)
+        actions = QHBoxLayout()
+        add_profile = QToolButton()
+        add_profile.setText(tr('新增配置'))
+        add_profile.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(add_profile)
+        menu.addAction(tr(QWEN_LOCAL), lambda: self.add_tts_profile('qwen3'))
+        menu.addSeparator()
+        for provider, (label, *_defaults) in TTS_WEB_PRESETS.items():
+            menu.addAction(label, lambda checked=False, key=provider: self.add_tts_profile(key))
+        menu.addSeparator()
+        menu.addAction(tr('脚本模式'), lambda: self.add_tts_profile('custom'))
+        add_profile.setMenu(menu)
+        actions.addWidget(add_profile)
+        self.tts_delete = QPushButton(tr('删除配置'))
+        self.tts_delete.clicked.connect(self.delete_tts_profile)
+        actions.addWidget(self.tts_delete)
+        left.addLayout(actions)
+        check_paths = QPushButton(tr('检查本机路径'))
+        check_paths.clicked.connect(self.check_tts_paths)
+        left.addWidget(check_paths)
+        layout.addLayout(left, 1)
+
+        engine = self.tts_engine = QWidget()
+        right = QVBoxLayout(engine)
+        right.setContentsMargins(0, 0, 0, 0)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.tts_provider = QComboBox()
+        self.tts_provider.addItem(tr(QWEN_LOCAL), 'qwen3')
+        for provider, (label, *_defaults) in TTS_WEB_PRESETS.items():
+            self.tts_provider.addItem(label, provider)
+        self.tts_provider.addItem(tr('脚本模式'), 'custom')
+        self.tts_name = QLineEdit()
+        self.tts_name.textEdited.connect(self.rename_tts_profile)
+        self.tts_connection = QComboBox()
+        self.tts_connection.addItem(tr('本地引擎'), 'local')
+        self.tts_connection.addItem(tr('云端服务'), 'service')
+        self.tts_connection.setEnabled(False)
+        self.tts_audio_format = QComboBox()
+        self.tts_audio_format.addItem('WAV', 'wav')
+        self.tts_audio_format.addItem('MP3', 'mp3')
+        self.tts_address = QLineEdit()
+        self.tts_address.setToolTip(tr('云端接口必须与 API Key 的服务区域一致。'))
+        self.tts_address.textEdited.connect(self.clear_tts_credentials_on_endpoint_change)
+        self.tts_model = QComboBox()
+        self.tts_model.setEditable(True)
+        self.tts_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.tts_language = QLineEdit()
+        self.tts_key, self.tts_secret, self.tts_token = (QLineEdit() for _ in range(3))
+        for control in (self.tts_key, self.tts_secret, self.tts_token):
+            control.setEchoMode(QLineEdit.EchoMode.Password)
+        self.tts_python = QLineEdit()
+        self.tts_adapter = QLineEdit()
+        self.tts_adapter.setAccessibleName(tr('Python 适配脚本'))
+        self.tts_script_source = QComboBox()
+        self.tts_script_source.addItem(tr('脚本地址'), 'file')
+        self.tts_script_source.addItem(tr('脚本代码'), 'code')
+        self.tts_script_source.currentIndexChanged.connect(self.update_tts_script_rows)
+        self.tts_adapter_code = QPlainTextEdit()
+        self.tts_adapter_code.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.tts_adapter_code.setPlaceholderText('def fastcm_tts(txt, path):\n    ...\n    return path')
+        self.tts_adapter_code.setMaximumHeight(180)
+        adapter_browse = QPushButton(tr('浏览…'))
+        adapter_browse.clicked.connect(self.choose_tts_adapter)
+        self.tts_adapter_row = QWidget()
+        adapter_layout = QHBoxLayout(self.tts_adapter_row)
+        adapter_layout.setContentsMargins(0, 0, 0, 0)
+        adapter_layout.addWidget(self.tts_adapter, 1)
+        adapter_layout.addWidget(adapter_browse)
+        self.tts_adapter_test = QPushButton(tr('测试语音合成'))
+        self.tts_adapter_test.clicked.connect(self.test_tts_adapter)
+        self.tts_voice = QLineEdit()
+        self.tts_device = QComboBox()
+        self.tts_device.addItem(tr('自动选择'), 'auto')
+        self.tts_device.addItem('CPU', 'cpu')
+        self.tts_device.addItem('CUDA', 'cuda')
+        form.addRow(tr('服务预设'), self.tts_provider)
+        form.addRow(tr('配置名称'), self.tts_name)
+        form.addRow(tr('连接方式'), self.tts_connection)
+        form.addRow(tr('语音服务地址'), self.tts_address)
+        self.tts_key_label = QLabel('API Key')
+        form.addRow(self.tts_key_label, self.tts_key)
+        form.addRow('Secret Access Key', self.tts_secret)
+        form.addRow(tr('会话令牌（可选）'), self.tts_token)
+        form.addRow(tr('本地运行设备'), self.tts_device)
+        self.tts_model_label = QLabel()
+        self.tts_model_label.setBuddy(self.tts_model)
+        form.addRow(self.tts_model_label, self.tts_model)
+        form.addRow(tr('Python 可执行文件'), self.tts_python)
+        form.addRow(tr('脚本来源'), self.tts_script_source)
+        form.addRow(tr('脚本地址'), self.tts_adapter_row)
+        form.addRow(tr('脚本代码'), self.tts_adapter_code)
+        form.addRow(tr('输出格式'), self.tts_audio_format)
+        form.addRow(tr('音色'), self.tts_voice)
+        form.addRow(tr('发音语言'), self.tts_language)
+        self.tts_details = QToolButton()
+        self.tts_details.setText(tr('更多配置（Details）'))
+        self.tts_details.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.tts_details.setArrowType(Qt.ArrowType.RightArrow)
+        self.tts_details.setCheckable(True)
+        advanced = QWidget()
+        advanced_layout = QFormLayout(advanced)
+        advanced_layout.setContentsMargins(0, 0, 0, 0)
+        self.tts_parameters = QPlainTextEdit()
+        self.tts_parameters.setPlaceholderText('{}')
+        self.tts_parameters.setMaximumHeight(100)
+        advanced_layout.addRow(tr('TTS 自定义参数（JSON）'), self.tts_parameters)
+        parameter_help = QLabel(tr('留空使用引擎默认值。按所选引擎填写参数，模型、音色和连接信息在上面单独设置。'))
+        parameter_help.setWordWrap(True)
+        advanced_layout.addRow(parameter_help)
+        advanced.hide()
+        self.tts_details.toggled.connect(advanced.setVisible)
+        self.tts_details.toggled.connect(lambda opened: self.tts_details.setArrowType(
+            Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow))
+        self.tts_form = form
+        right.addLayout(form)
+        test_actions = QHBoxLayout()
+        test_actions.addWidget(self.tts_details)
+        test_actions.addWidget(self.tts_adapter_test)
+        test_actions.addStretch()
+        right.addLayout(test_actions)
+        right.addWidget(advanced)
+        right.addStretch()
+        self.tts_docs = QLabel()
+        self.tts_docs.setOpenExternalLinks(True)
+        self.tts_docs.setWordWrap(True)
+        right.addWidget(self.tts_docs)
+        media_help = QLabel(tr('音频统一保存到 Anki 媒体目录（collection.media）。开启媒体同步后，卡片引用的音频也会同步。'))
+        media_help.setWordWrap(True)
+        right.addWidget(media_help)
+        layout.addWidget(engine, 3)
+        self.tts_credentials = {}
+        self.tts_code_drafts = {}
+        self.tts_initial_code = {}
+        self.tts_original_credentials = {}
+        self.tts_credential_errors = set()
+        self.tts_provider_loaded = None
+        stored = getattr(config, 'data', {}).get('tts_settings', {})
+        stored = stored if isinstance(stored, dict) else {}
+        self.tts_profiles = {}
+        self.tts_current = None
+        if isinstance(stored.get('profiles'), list):
+            for item in stored['profiles']:
+                if isinstance(item, dict) and isinstance(item.get('id'), str) and item['id']:
+                    name = item.get('name')
+                    self.tts_profiles[item['id']] = dict(item, name=name if isinstance(name, str) and name.strip() else tr('语音配置'))
+            self.refresh_tts_profiles(stored.get('selected_id'))
+        else:
+            self.add_tts_profile(stored.get('provider', 'dashscope'), stored)
+        self.tts_profile.currentItemChanged.connect(self.select_tts_profile)
+        self.tts_provider.currentIndexChanged.connect(self.change_tts_provider)
+        return page
+
+    def widget_values(self):
+        if self.tts_only:
+            return [self.tts_profile_settings(), self.tts_credentials, self.tts_code_drafts]
+        return super().widget_values()
+
+    def tts_secret_values(self):
+        return {key: field.text().strip() for key, field in
+                (('key', self.tts_key), ('secret', self.tts_secret), ('token', self.tts_token))
+                if field.text().strip()}
+
+    def clear_tts_credentials_on_endpoint_change(self, endpoint):
+        original = self.tts_original_credentials.get(self.tts_current)
+        if not original or self.tts_secret_values() != original[1]:
+            return
+        profile = dict(original[0], endpoint=endpoint)
+        try:
+            same = tts_cloud.credential_scope(profile) == tts_cloud.credential_scope(original[0])
+        except ValueError:
+            same = False
+        if not same:
+            for field in (self.tts_key, self.tts_secret, self.tts_token):
+                field.clear()
+
+    def capture_tts_profile(self):
+        if self.tts_current in self.tts_profiles:
+            profile = self.tts_profiles[self.tts_current]
+            if self.tts_provider.currentData() == 'custom' and self.tts_script_source.currentData() == 'code':
+                self.tts_code_drafts[self.tts_current] = self.tts_adapter_code.toPlainText()
+            self.tts_profiles[self.tts_current] = {
+                'id': self.tts_current, 'name': self.tts_name.text().strip(),
+                **self.tts_values(validate=False),
+                'has_credentials': profile.get('has_credentials', False),
+            }
+            if self.tts_provider.currentData() in TTS_WEB_PRESETS and self.tts_current not in self.tts_credential_errors:
+                self.tts_credentials[self.tts_current] = self.tts_secret_values()
+
+    def tts_profile_settings(self):
+        self.capture_tts_profile()
+        return {'selected_id': self.tts_current, 'profiles': list(self.tts_profiles.values())}
+
+    def refresh_tts_profiles(self, selected):
+        blocker = QSignalBlocker(self.tts_profile)
+        self.tts_profile.clear()
+        selected_row = 0
+        for row, (ident, item) in enumerate(self.tts_profiles.items()):
+            list_item = QListWidgetItem(item.get('name') or tr('语音配置'))
+            list_item.setData(Qt.ItemDataRole.UserRole, ident)
+            self.tts_profile.addItem(list_item)
+            if ident == selected:
+                selected_row = row
+        self.tts_profile.setCurrentRow(selected_row if self.tts_profiles else -1)
+        blocker.unblock()
+        self.tts_current = None
+        self.select_tts_profile()
+
+    def select_tts_profile(self, *_):
+        self.capture_tts_profile()
+        item = self.tts_profile.currentItem()
+        self.tts_current = item.data(Qt.ItemDataRole.UserRole) if item else None
+        current = self.tts_profiles.get(self.tts_current)
+        self.load_tts_settings(current or {})
+        self.tts_engine.setEnabled(current is not None)
+        self.tts_delete.setEnabled(current is not None)
+
+    def add_tts_profile(self, provider, settings=None, ident=None):
+        self.capture_tts_profile()
+        values = {'provider': provider, **tts_cloud.defaults(provider), **(settings or {})}
+        name = values.get('name') or (
+            TTS_WEB_PRESETS[provider][0] if provider in TTS_WEB_PRESETS
+            else tr(QWEN_LOCAL if provider == 'qwen3' else '脚本模式'))
+        existing_names = {item['name'].casefold() for item in self.tts_profiles.values()}
+        base_name = name
+        suffix = 2
+        while name.casefold() in existing_names:
+            name = f'{base_name} {suffix}'
+            suffix += 1
+        if not ident or ident in self.tts_profiles:
+            ident = uuid4().hex
+        self.tts_profiles[ident] = {**values, 'id': ident, 'name': name}
+        self.refresh_tts_profiles(ident)
+
+    def rename_tts_profile(self, name):
+        item = self.tts_profile.currentItem()
+        if item:
+            item.setText(name.strip() or tr('语音配置'))
+
+    def delete_tts_profile(self):
+        item = self.tts_profiles[self.tts_current]
+        answer = QMessageBox.question(self, tr('删除配置'), tr('删除语音配置“%s”？') % item['name'])
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        index = self.tts_profile.currentRow()
+        del self.tts_profiles[self.tts_current]
+        remaining = list(self.tts_profiles)
+        self.refresh_tts_profiles(remaining[min(index, len(remaining) - 1)] if remaining else None)
+
+    def change_tts_provider(self, *_):
+        provider = self.tts_provider.currentData()
+        if provider != self.tts_provider_loaded:
+            if self.tts_provider_loaded == 'custom' and self.tts_script_source.currentData() == 'code':
+                self.tts_code_drafts[self.tts_current] = self.tts_adapter_code.toPlainText()
+            self.tts_credential_errors.discard(self.tts_current)
+            self.tts_credentials[self.tts_current] = {}
+            default_name = TTS_WEB_PRESETS[provider][0] if provider in TTS_WEB_PRESETS else tr(
+                QWEN_LOCAL if provider == 'qwen3' else '脚本模式')
+            name = self.tts_name.text()
+            old = next((preset[0] for key, preset in TTS_WEB_PRESETS.items()
+                        if key == self.tts_provider_loaded), tr(QWEN_LOCAL if self.tts_provider_loaded == 'qwen3' else '脚本模式'))
+            if name == old:
+                name = default_name
+            self.load_tts_settings({'provider': provider, 'name': name})
+            self.rename_tts_profile(name)
+
+    def load_tts_settings(self, stored):
+        provider = stored.get('provider', 'dashscope')
+        self.tts_provider_loaded = provider
+        with QSignalBlocker(self.tts_provider):
+            self.tts_provider.setCurrentIndex(max(0, self.tts_provider.findData(provider)))
+        preset = TTS_WEB_PRESETS.get(provider)
+        external = preset is not None
+        values = {**tts_cloud.defaults(provider), **stored}
+        if provider == 'google' and values.get('endpoint') == 'https://texttospeech.googleapis.com/v1/text:synthesize':
+            values.update(tts_cloud.defaults(provider))
+        self.tts_name.setText(stored.get('name', ''))
+        self.tts_device.setCurrentIndex(max(0, self.tts_device.findData(stored.get('device'))))
+        self.tts_connection.setCurrentIndex(self.tts_connection.findData('service' if external else 'local'))
+        self.tts_audio_format.setCurrentIndex(max(0, self.tts_audio_format.findData(stored.get('audio_format'))))
+        managed = stored.get('adapter_file')
+        self.tts_script_source.setCurrentIndex(self.tts_script_source.findData('code' if managed else 'file'))
+        code = self.tts_code_drafts.get(self.tts_current, '')
+        if managed and self.tts_current not in self.tts_code_drafts:
+            try:
+                code = tts_runtime.managed_script_path(managed).read_text(encoding='utf-8')
+            except (OSError, ValueError):
+                code = ''
+            else:
+                self.tts_initial_code[self.tts_current] = code
+        self.tts_adapter_code.setPlainText(code)
+        for control, key in ((self.tts_address, 'endpoint'), (self.tts_voice, 'voice'), (self.tts_language, 'language'),
+                             (self.tts_python, 'python'), (self.tts_adapter, 'adapter')):
+            value = values.get(key) or tts_cloud.defaults(provider).get(key, '')
+            control.setText(value if isinstance(value, str) else '')
+        models = preset[2] if preset else tts_cloud.LOCAL_MODELS if provider == 'qwen3' else ()
+        self.tts_model.clear()
+        self.tts_model.addItems(models)
+        self.tts_model.setEditText(values.get('model') or (models[0] if models else ''))
+        if provider == 'qwen3' and not self.tts_voice.text():
+            self.tts_voice.setText('Vivian')
+        parameters = stored.get('parameters', '')
+        if isinstance(parameters, dict):
+            parameters = json.dumps(parameters, ensure_ascii=False, indent=2) if parameters else ''
+        self.tts_parameters.setPlainText(parameters if isinstance(parameters, str) else '')
+        secret = self.tts_credentials.get(self.tts_current)
+        if external and secret is None and stored.get('has_credentials'):
+            try:
+                secret = tts_cloud.credentials(values)
+                self.tts_original_credentials[self.tts_current] = (values, secret)
+                self.tts_credential_errors.discard(self.tts_current)
+            except ValueError as error:
+                self.tts_credential_errors.add(self.tts_current)
+                QMessageBox.warning(self, tr('TTS 配置'), str(error))
+        for key, widget in (('key', self.tts_key), ('secret', self.tts_secret), ('token', self.tts_token)):
+            widget.setText((secret or {}).get(key, ''))
+            widget.setEnabled(self.tts_current not in self.tts_credential_errors)
+        self.tts_form.setRowVisible(self.tts_address, external)
+        self.tts_form.setRowVisible(self.tts_key, external)
+        self.tts_form.setRowVisible(self.tts_secret, provider == 'polly')
+        self.tts_form.setRowVisible(self.tts_token, provider == 'polly')
+        self.tts_key_label.setText('Access Key ID' if provider == 'polly' else 'API Key')
+        self.tts_form.setRowVisible(self.tts_language, external)
+        legacy_adapter = provider == 'custom' and tts_runtime.adapter_has_overrides(stored)
+        self.tts_form.setRowVisible(self.tts_device, not external and (provider != 'custom' or legacy_adapter))
+        self.tts_form.setRowVisible(self.tts_python, not external)
+        self.update_tts_script_rows()
+        self.tts_form.setRowVisible(self.tts_audio_format, provider == 'custom')
+        self.tts_form.setRowVisible(self.tts_model, provider not in ('azure', 'custom') or legacy_adapter)
+        self.tts_form.setRowVisible(self.tts_voice, provider != 'custom' or legacy_adapter)
+        self.tts_details.setVisible(provider != 'custom' or legacy_adapter)
+        if self.tts_details.isHidden():
+            self.tts_details.setChecked(False)
+        self.tts_model_label.setText(tr('调用模型') if external else tr('模型 ID 或本地目录'))
+        url = preset[-1] if preset else 'https://github.com/QwenLM/Qwen3-TTS' if provider == 'qwen3' else ''
+        self.tts_docs.setText(
+            f'<a href="{url}">{tr("官方操作文档")}</a>' if url else
+            '<br>'.join(tr(TTS_SCRIPT_HELP).splitlines()) + '<br>' +
+            tr('粘贴的代码在点击“确定”后保存为 Anki 用户资料目录里的 Python 文件。'))
+
+    def update_tts_script_rows(self):
+        custom = self.tts_provider.currentData() == 'custom'
+        pasted = self.tts_script_source.currentData() == 'code'
+        self.tts_form.setRowVisible(self.tts_script_source, custom)
+        self.tts_form.setRowVisible(self.tts_adapter_row, custom and not pasted)
+        self.tts_form.setRowVisible(self.tts_adapter_code, custom and pasted)
+
+    def tts_values(self, validate=True):
+        values = {'provider': self.tts_provider.currentData(), 'connection': self.tts_connection.currentData(),
+                  'endpoint': self.tts_address.text().strip(), 'model': self.tts_model.currentText().strip(),
+                  'voice': self.tts_voice.text().strip(), 'device': self.tts_device.currentData(),
+                  'python': self.tts_python.text().strip(),
+                  'parameters': self.tts_parameters.toPlainText().strip()}
+        if values['connection'] == 'service':
+            values['language'] = self.tts_language.text().strip()
+        adapter = self.tts_adapter.text().strip()
+        if values['provider'] == 'custom' and self.tts_script_source.currentData() == 'code':
+            values['adapter_file'] = self.tts_current + '.py'
+        elif adapter and values['provider'] == 'custom':
+            values['adapter'] = adapter
+        if values['provider'] == 'custom' and self.tts_audio_format.currentData() == 'mp3':
+            values['audio_format'] = 'mp3'
+        if validate:
+            self.validate_tts_endpoint(values)
+            self.validate_tts_adapter(values)
+            values['parameters'] = parse_parameters(values['parameters'])
+        return values
+
+    @staticmethod
+    def validate_tts_endpoint(values):
+        endpoint = values.get('endpoint')
+        if endpoint and values.get('connection') == 'service':
+            try:
+                url = urlsplit(endpoint)
+                port = url.port
+                if (any(char.isspace() for char in endpoint) or url.scheme != 'https'
+                        or not url.hostname or not url.path.strip('/') or url.username is not None
+                        or url.query or url.fragment or port == 0):
+                    raise ValueError()
+            except ValueError:
+                raise ValueError(tr('云端语音服务需要使用 HTTPS 接口地址。')) from None
+
+    @staticmethod
+    def validate_tts_adapter(values):
+        script = values.get('adapter')
+        if not script:
+            return
+        path = Path(script)
+        if not tts_transfer.is_absolute_reference(script) or path.suffix.lower() != '.py':
+            raise ValueError(tr('适配脚本需要填写本机 .py 文件的绝对路径。'))
+
+    def choose_tts_adapter(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr('选择 Python 适配脚本'), self.tts_adapter.text(),
+                                              tr('Python 脚本 (*.py)'))
+        if path:
+            self.tts_adapter.setText(path)
+
+    def test_tts_adapter(self):
+        import wave
+        temporary = QTemporaryDir()
+        if not temporary.isValid():
+            QMessageBox.warning(self, tr('测试语音合成'), tr('无法创建音频测试的临时目录。'))
+            return
+        try:
+            values = self.tts_values()
+            if values.pop('adapter_file', None):
+                code = self.tts_adapter_code.toPlainText()
+                tts_runtime.validate_script_code(code)
+                script = Path(temporary.path()) / 'test_adapter.py'
+                tts_runtime.write_script(script, code.encode('utf-8'))
+                values['adapter'] = str(script)
+            external = values['connection'] == 'service'
+            argv = None if external else tts_runtime.command(values)
+        except ValueError as error:
+            QMessageBox.warning(self, tr('测试语音合成'), str(error))
+            return
+        except OSError:
+            QMessageBox.warning(self, tr('测试语音合成'), tr('无法保存 TTS 脚本代码。'))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr('测试语音合成'))
+        dialog.resize(520, 280)
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit('Hello from FastCard Maker.')
+        text.setAccessibleName(tr('测试文字'))
+        layout.addWidget(QLabel(tr('测试文字')))
+        layout.addWidget(text, 1)
+        status = QLabel()
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        run = buttons.addButton(tr('运行测试'), QDialogButtonBox.ButtonRole.ActionRole)
+        play = buttons.addButton(tr('播放音频'), QDialogButtonBox.ButtonRole.ActionRole)
+        play.setEnabled(False)
+        layout.addWidget(buttons)
+
+        process = QProcess(dialog)
+        process.setStandardOutputFile(QProcess.nullDevice())
+        process.setStandardErrorFile(QProcess.nullDevice())
+        timer = QTimer(dialog)
+        timer.setSingleShot(True)
+        timer.setInterval(600000)
+        suffix = tts_runtime.audio_suffix(values)
+        output = Path(temporary.path()) / ('test' + suffix)
+        request = b''
+        executor = ThreadPoolExecutor(max_workers=1) if external else None
+        cancelled = Event()
+        future = None
+        previous_output = output
+        poll = QTimer(dialog)
+        poll.setInterval(60)
+
+        def stop_playback():
+            from aqt.sound import av_player
+            av_player.stop_and_clear_queue_if_caller(dialog)
+
+        def play_audio():
+            from aqt.sound import av_player
+            av_player.play_file_with_caller(str(previous_output), dialog)
+
+        def show_audio():
+            duration = tts_runtime.validate_audio(previous_output)
+            play.setEnabled(True)
+            status.setText(tr('测试成功，可以播放音频。') if duration is None else
+                           tr('测试成功，生成 %.2f 秒音频。') % duration)
+
+        def poll_cloud():
+            if not future.done():
+                return
+            poll.stop()
+            run.setEnabled(True)
+            try:
+                previous_output.write_bytes(future.result())
+                show_audio()
+            except ValueError as error:
+                status.setText(str(error))
+            except (OSError, wave.Error, EOFError):
+                status.setText(tr('云端语音服务未返回有效音频。'))
+
+        play.clicked.connect(play_audio)
+        poll.timeout.connect(poll_cloud)
+
+        def start():
+            nonlocal request, future, previous_output
+            sentence = text.toPlainText().strip()
+            if not sentence:
+                return
+            if play.isEnabled():
+                stop_playback()
+            play.setEnabled(False)
+            previous_output = output.with_name(uuid4().hex + suffix)
+            run.setEnabled(False)
+            status.setText(tr('正在合成测试音频…'))
+            if executor:
+                future = executor.submit(tts_cloud.synthesize, values, sentence, cancelled.is_set,
+                                         self.tts_secret_values())
+                poll.start()
+                return
+            request = tts_runtime.request(values, sentence, previous_output)
+            process.start(argv[0], argv[1:])
+            if process.state() != QProcess.ProcessState.NotRunning:
+                timer.start()
+
+        def send():
+            process.write(request)
+            process.closeWriteChannel()
+
+        def failed():
+            if process.state() == QProcess.ProcessState.NotRunning:
+                timer.stop()
+                run.setEnabled(True)
+                status.setText(tr('无法运行适配脚本，请检查 Python 和模型依赖。'))
+
+        def finished(code, _exit_status):
+            timer.stop()
+            run.setEnabled(True)
+            message = tts_runtime.adapter_error(code) if values['provider'] == 'custom' else ''
+            if message:
+                status.setText(message)
+                return
+            try:
+                if code != 0:
+                    raise ValueError()
+                show_audio()
+            except (ValueError, OSError, wave.Error, EOFError):
+                status.setText(tr('TTS 未生成可读取的 %s 音频。') % suffix[1:].upper())
+                return
+
+        process.started.connect(send)
+        process.errorOccurred.connect(failed)
+        process.finished.connect(finished)
+        timer.timeout.connect(process.kill)
+        run.clicked.connect(start)
+        dialog.exec()
+        if play.isEnabled():
+            stop_playback()
+        if executor:
+            cancelled.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+        if process.state() != QProcess.ProcessState.NotRunning:
+            process.kill()
+            process.waitForFinished(1000)
+        dialog.deleteLater()
+
+    def show_path_report(self, title, message, issues, confirm=False):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.resize(620, 350)
+        layout = QVBoxLayout(dialog)
+        summary = QLabel(message)
+        summary.setTextFormat(Qt.TextFormat.PlainText)
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        report = QPlainTextEdit()
+        report.setReadOnly(True)
+        report.setPlainText(tts_transfer.describe(issues) if issues else tr('未发现无效路径。'))
+        layout.addWidget(report)
+        buttons = QDialogButtonBox((QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+                                   if confirm else QDialogButtonBox.StandardButton.Close)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        return accepted
+
+    def check_settings_paths(self):
+        issues = tts_transfer.settings_path_issues(getattr(config, 'data', {}))
+        self.show_path_report(tr('检查本机路径'), tr('检查当前资料的 TTS、词典及旧版路径设置。'), issues)
+
+    def check_tts_paths(self):
+        profiles = self.tts_profile_settings()['profiles']
+        issues = tts_transfer.path_issues(profiles, self.tts_code_drafts, read_scripts=True)
+        self.show_path_report(tr('检查本机路径'), tr('检查当前 TTS 配置和脚本中写明的路径。'), issues)
+
     def _toggle_css(self, checked):
         self.css_panel.setVisible(checked)
         self.css_toggle.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
@@ -213,35 +830,61 @@ class SettingDialog(Dialog):
         if active_job():
             QMessageBox.information(self, tr('读取配置'), tr('请等待当前查询任务结束后再读取配置。'))
             return
-        filename, _ = QFileDialog.getOpenFileName(self, tr('读取配置'), config.media_dir,
-                                                  tr('FastCard Maker 配置 (*.json)'))
+        filename, _ = QFileDialog.getOpenFileName(self, tr('导入配置'), config.media_dir,
+                                                  tr('FastCard Maker 配置 (*.json *.zip)'))
         if not filename:
+            return
+        if Path(filename).suffix.lower() == '.zip':
+            from .backup_controls import import_backup
+            import_backup(self, filename)
             return
         try:
             if Path(filename).suffix.lower() != '.json':
                 raise ValueError()
             from ..utils.config_storage import read_object
             settings = read_object(filename)
+            from ..service import settings_transfer
+            if settings.get('format') in (settings_transfer.FORMAT, tts_transfer.FORMAT) or (
+                    'provider' in settings and 'connection' in settings):
+                current = getattr(config, 'data', {}) or {}
+                bundle = settings_transfer.parse(settings, current)
+                for entry in bundle['tts']:
+                    self.validate_tts_endpoint(entry['profile'])
+                    self.validate_tts_adapter(entry['profile'])
+                issues = settings_transfer.issues(bundle)
+                message = tr('将文件中的配置导入本机。请检查路径。文件中缺少的 API 凭证会保留本机已有值。')
+                if not self.show_path_report(tr('导入配置'), message, issues, confirm=True):
+                    return
+                settings_transfer.apply(bundle, config, current.get('backup_mode', 'manual'))
+                self.finish_configuration_import()
+                return
             if isinstance(settings, dict) and settings.get('format') in ('fastcm-local', 'fastcm-backup'):
                 settings = settings.get('settings')
             from ..utils.config_storage import validate_settings
             validate_settings(settings, importing=True)
-            answer = QMessageBox.question(self, tr('读取配置'),
-                tr('读取文件中的设置到本机？本机词典路径和 API Key 保留，媒体配置暂不覆盖。'),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if answer != QMessageBox.StandardButton.Yes:
+            message = tr('读取文件中的设置到本机？本机词典路径和 API Key 保留，媒体配置暂不覆盖。')
+            issues = tts_transfer.settings_path_issues(settings, include_local_scripts=False)
+            if issues:
+                accepted = self.show_path_report(tr('读取配置'), message, issues, confirm=True)
+            else:
+                accepted = QMessageBox.question(self, tr('读取配置'), message,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+            if not accepted:
                 return
             config.import_settings(settings)
         except (OSError, ValueError, TypeError):
             QMessageBox.warning(self, tr('配置读取失败'), tr('无法读取配置文件，请检查文件格式或权限。原配置未重置。'))
             return
+        self.finish_configuration_import()
+
+    def finish_configuration_import(self):
         from ..service.ai_config import clear_session_keys
         clear_session_keys()
         self.configuration_loaded = True
         QMessageBox.information(self, tr('读取配置'),
             tr('已读取到本机。下次打开选项时，可选择是否覆盖媒体配置。'))
-        self.reject()
+        self.done(QDialog.DialogCode.Rejected)
 
     def reset(self):
         from .backup_controls import choose_mode
@@ -250,7 +893,7 @@ class SettingDialog(Dialog):
         self.ai_send_mode.setCurrentIndex(0)
         self.ai_rate.setValue(29)
         self.ai_timeout.setValue(600)
-        self.ai_connect_timeout.setValue(10)
+        self.ai_connect_timeout.setValue(DEFAULT_CONNECT_TIMEOUT)
         self.ai_retries.setValue(2)
         self.ai_markdown.setChecked(True)
         self.ai_css_enabled.setChecked(False)
@@ -286,7 +929,99 @@ class SettingDialog(Dialog):
             'thread_number': self.input_thread_number.value(),
             'cloze_str': self.input_cloze_str.text(), 'sound_str': self.input_sound_str.text()}
 
+    def save_tts(self):
+        tts = self.tts_profile_settings()
+        names = set()
+        scripts = []
+        for index, profile in enumerate(tts['profiles']):
+            field = self.tts_address
+            try:
+                name = profile['name'].casefold()
+                if not name or name in names:
+                    field = self.tts_name
+                    raise ValueError(tr('请为每份语音配置填写不同的名称。'))
+                names.add(name)
+                self.validate_tts_endpoint(profile)
+                field = self.tts_adapter
+                self.validate_tts_adapter(profile)
+                if profile.get('adapter_file') and profile['id'] in self.tts_code_drafts:
+                    field = self.tts_adapter_code
+                    code = self.tts_code_drafts[profile['id']]
+                    tts_runtime.validate_script_code(code)
+                    if code != self.tts_initial_code.get(profile['id']):
+                        scripts.append((tts_runtime.managed_script_path(profile['adapter_file']), code.encode('utf-8')))
+                field = self.tts_parameters
+                parameters = parse_parameters(profile.get('parameters', {}))
+                secrets = self.tts_credentials.get(profile['id'], {})
+                if profile['provider'] == 'polly' and secrets.get('key') and not secrets.get('secret'):
+                    field = self.tts_secret
+                    raise ValueError(tr('Amazon Polly 需要 Access Key ID 和 Secret Access Key。'))
+            except ValueError as error:
+                self.settings_tabs.setCurrentIndex(self.tts_tab)
+                self.tts_profile.setCurrentRow(index)
+                if field is self.tts_parameters:
+                    self.tts_details.setChecked(True)
+                field.setFocus()
+                QMessageBox.warning(self, tr('语音合成'), str(error))
+                return False
+            tts['profiles'][index] = dict(profile, parameters=parameters)
+        originals = {item['id']: item for item in getattr(config, 'data', {}).get('tts_settings', {}).get('profiles', [])
+                     if isinstance(item, dict) and item.get('id')}
+        changes = []
+        written = []
+        scripts_written = []
+        failed_writing_script = False
+        try:
+            for profile in tts['profiles']:
+                ident = profile['id']
+                previous = originals.pop(ident, {})
+                secrets = self.tts_credentials.get(ident)
+                if secrets is not None and profile['connection'] == 'service':
+                    before, old_secrets = self.tts_original_credentials.get(ident, ({}, {}))
+                    if secrets != old_secrets or secrets and profile['endpoint'] != before.get('endpoint'):
+                        changes.append((profile, secrets, previous))
+                    profile['has_credentials'] = bool(secrets.get('key'))
+                elif previous.get('has_credentials') and profile['connection'] == 'local':
+                    changes.append((previous, {}, previous))
+                    profile['has_credentials'] = False
+            for deleted in originals.values():
+                if deleted.get('has_credentials'):
+                    changes.append((deleted, {}, deleted))
+            for profile, secrets, previous in changes:
+                original = tts_cloud.credentials(previous) if previous.get('has_credentials') else {}
+                tts_cloud.save_credentials(profile, secrets)
+                written.append((previous or profile, original))
+            failed_writing_script = True
+            for path, code in scripts:
+                original = path.read_bytes() if path.exists() else None
+                if original != code:
+                    tts_runtime.write_script(path, code)
+                    scripts_written.append((path, original))
+            failed_writing_script = False
+            config.update({'tts_settings': tts})
+        except (OSError, ValueError) as exc:
+            from ..utils.logger import logger
+            for path, original in reversed(scripts_written):
+                try:
+                    if original is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        tts_runtime.write_script(path, original)
+                except OSError:
+                    logger.error('Could not restore a managed TTS script')
+            for profile, original in reversed(written):
+                try:
+                    tts_cloud.save_credentials(profile, original)
+                except OSError:
+                    logger.error('Could not restore a TTS vault entry')
+            detail = (str(exc) if isinstance(exc, ValueError) else
+                      tr('无法保存 TTS 脚本代码。' if failed_writing_script else '无法保存 TTS 配置。'))
+            QMessageBox.warning(self, tr('TTS 配置'), detail)
+            return False
+
     def save(self):
+        if self.tts_only:
+            return self.save_tts()
         if self.ai_css_enabled.isChecked():
             try:
                 rules(self.style_css.toPlainText())
@@ -302,6 +1037,10 @@ class SettingDialog(Dialog):
         config.update(self.pending_settings())
 
     def accept(self):
+        if self.tts_only:
+            if self.save() is not False:
+                super().accept()
+            return
         previous = getattr(config, 'ui_language', '')
         if self.save() is False:
             return

@@ -12,7 +12,7 @@ from html import unescape
 import requests
 from bs4 import BeautifulSoup
 
-from .ai_config import profile_for, session_key, validate_profile
+from .ai_config import DEFAULT_CONNECT_TIMEOUT, profile_for, session_key, validate_profile
 from .result import QueryResult
 from ..utils.ai_format import render as render_output, style_for
 from ..context import config
@@ -53,7 +53,7 @@ def _send(address, headers, payload, profile, cancelled):
                 raise AIError(tr('AI 任务已取消。'), code='cancelled')
             diagnostics.dispatched(attempt + 1)
             response = requests.post(address, headers=headers, json=payload,
-                                     timeout=(profile.get('connect_timeout', 10), profile.get('timeout', 600)),
+                                     timeout=(profile.get('connect_timeout', DEFAULT_CONNECT_TIMEOUT), profile.get('timeout', 600)),
                                      allow_redirects=False, stream=bool(payload.get('stream')))
             if _response_ready.get():
                 _response_ready.get()(response)

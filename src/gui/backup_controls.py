@@ -1,5 +1,4 @@
-"""Unified backup mode and explicit portable ZIP import/export."""
-from datetime import datetime
+"""Automatic backup choices and manual transfer of global settings."""
 from pathlib import Path
 from aqt.qt import *
 from ..context import config
@@ -16,8 +15,8 @@ def build_controls(dialog, layout):
     actions = QActionGroup(menu)
     actions.setExclusive(True)
     dialog.backup_modes = {}
-    mode = getattr(config, 'data', {}).get('backup_mode', 'auto')
-    for code, label in (('auto', tr('自动备份')), ('manual', tr('手动备份'))):
+    mode = getattr(config, 'data', {}).get('backup_mode', 'manual')
+    for code, label in (('auto', tr('自动备份')), ('manual', tr('不参与自动备份'))):
         action = menu.addAction(label)
         action.setCheckable(True)
         actions.addAction(action)
@@ -26,20 +25,18 @@ def build_controls(dialog, layout):
         action.triggered.connect(lambda checked, value=code: choose_mode(dialog, value))
     dialog.backup_mode.setMenu(menu)
     box.addWidget(with_help(dialog.backup_mode, tr('配置保存'), tr(
-        '自动备份：保存修改后，将 AI 配置和当前 Python 脚本更新到媒体库 ZIP，随 Anki 媒体同步。'
-        '手动备份：AI 配置和脚本只保存到本机，使用导入／导出 ZIP 自行传递。普通设置、字段配置和脚本勾选状态始终保存在媒体配置中。\n\n'
-        '词典路径、MDX／MDD 文件、词典附带 JS、对话记录和回收站中的旧脚本不进入备份。'
-        '旧脚本仅在本机保留七天，恢复为当前脚本后才参与备份。\n\n'
-        'API Key 只保存在本机系统凭证库，不参与同步和备份；换设备后重新填写。'
-        '导入缺少密钥的备份不会清空已有密钥。导出只包含已保存的配置，当前页面的修改需要先点击确定保存。')))
-    box.addWidget(QLabel(tr('API Key 仅存本机系统凭证库，不参与同步和备份。')))
+        '自动备份会同步 AI 配置和当前词典脚本。选择“不参与自动备份”后，这两项可通过导入和导出手动传递。普通设置和字段配置沿用媒体配置。\n\n'
+        'TTS 配置、API 凭证和手动导出的文件不参与自动备份。导出使用已保存的配置。')))
+    notice = QLabel(tr('TTS 配置和 API 凭证不参与自动备份。'))
+    notice.setWordWrap(True)
+    box.addWidget(notice)
     dialog.backup_manual = QWidget()
     buttons = QHBoxLayout(dialog.backup_manual)
     buttons.setContentsMargins(0, 0, 0, 0)
-    dialog.import_backup_button = QPushButton(tr('导入 ZIP'))
-    dialog.export_backup_button = QPushButton(tr('导出 ZIP'))
+    dialog.import_backup_button = QPushButton(tr('导入配置'))
+    dialog.export_backup_button = QPushButton(tr('导出配置'))
     dialog.export_backup_button.setToolTip(tr('导出已保存的配置；当前页面未保存的修改不会包含在内。'))
-    dialog.import_backup_button.clicked.connect(lambda: import_backup(dialog))
+    dialog.import_backup_button.clicked.connect(dialog.read_configuration)
     dialog.export_backup_button.clicked.connect(lambda: export_backup(dialog))
     buttons.addWidget(dialog.import_backup_button)
     buttons.addWidget(dialog.export_backup_button)
@@ -49,38 +46,57 @@ def build_controls(dialog, layout):
 
 
 def choose_mode(dialog, mode):
-    mode = mode if mode in ('auto', 'manual') else 'auto'
+    mode = mode if mode in ('auto', 'manual') else 'manual'
     dialog._backup_mode = mode
     dialog.backup_modes[mode].setChecked(True)
-    dialog.backup_mode.setText(tr('手动备份' if mode == 'manual' else '自动备份'))
-    dialog.backup_manual.setVisible(mode == 'manual')
+    dialog.backup_mode.setText(tr('不参与自动备份' if mode == 'manual' else '自动备份'))
 
 
 def export_backup(dialog):
     from ..service.script_library import snapshot, script_directory
     from ..service.ai_support.store import read_settings
-    from ..utils.backup_store import write_bundle
-    from ..utils.config_storage import portable
-    name = '_fastcm_' + datetime.now().strftime('%Y%m%d_%H%M%S') + '.zip'
-    path, _ = QFileDialog.getSaveFileName(dialog, tr('导出 ZIP'), str(Path(config.media_dir) / name), '*.zip')
+    from ..service.settings_transfer import build
+    from ..utils.config_storage import atomic_write
+
+    options = QDialog(dialog)
+    options.setWindowTitle(tr('导出配置'))
+    layout = QVBoxLayout(options)
+    keys = QCheckBox(tr('包含 API 凭证'))
+    scripts = QCheckBox(tr('包含本地 Python 脚本'))
+    notice = QLabel(tr('API 凭证会明文写入导出文件，请妥善保管。脚本也可能包含自己写入的密钥。'))
+    notice.setWordWrap(True)
+    for widget in (keys, scripts, notice):
+        layout.addWidget(widget)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(options.accept)
+    buttons.rejected.connect(options.reject)
+    layout.addWidget(buttons)
+    accepted = options.exec() == QDialog.DialogCode.Accepted
+    include_keys, include_scripts = keys.isChecked(), scripts.isChecked()
+    options.deleteLater()
+    if not accepted:
+        return
+    path, _ = QFileDialog.getSaveFileName(dialog, tr('导出配置'), str(Path.home() / 'FastCardMaker.json'),
+                                         tr('FastCard Maker 配置 (*.json)'))
     if not path:
         return
     try:
-        if Path(path).suffix.lower() != '.zip':
-            path += '.zip'
-        ai = read_settings()
-        data = {'ai_settings': portable(ai)}
-        write_bundle(path, settings=portable(data), scripts=snapshot(script_directory()))
-        QMessageBox.information(dialog, tr('导出 ZIP'), tr('备份已导出。'))
-    except (OSError, ValueError, SyntaxError) as error:
-        QMessageBox.warning(dialog, tr('导出 ZIP'), str(error))
+        if Path(path).suffix.lower() != '.json':
+            path += '.json'
+        bundle = build(config.data or {}, read_settings(include_keys=include_keys),
+                       snapshot(script_directory()) if include_scripts else {}, include_keys, include_scripts)
+        atomic_write(path, bundle)
+        dialog.show_path_report(tr('导出配置'), tr('配置已导出。文件内记录了导出时发现的路径问题。'),
+                                bundle['path_checks'])
+    except (OSError, ValueError, SyntaxError, UnicodeError):
+        QMessageBox.warning(dialog, tr('导出配置'), tr('无法导出插件配置，请检查文件、脚本和系统凭证库。'))
 
 
-def import_backup(dialog):
+def import_backup(dialog, path=None):
     from ..utils.backup_store import read_bundle
-    from ..service.script_library import install_library
-    from ..service.ai_config import clear_session_keys
-    path, _ = QFileDialog.getOpenFileName(dialog, tr('导入 ZIP'), config.media_dir, '*.zip')
+    from ..service.settings_transfer import apply
+    if path is None:
+        path, _ = QFileDialog.getOpenFileName(dialog, tr('导入 ZIP'), config.media_dir, '*.zip')
     if not path:
         return
     try:
@@ -89,9 +105,17 @@ def import_backup(dialog):
         bundle = read_bundle(path)
         if bundle is None:
             raise ValueError('Backup not found')
-        if QMessageBox.question(dialog, tr('导入 ZIP'), tr('用备份中的配置和脚本更新本机？当前页面未保存的修改将放弃，导入后关闭此页。缺失的 API Key 不会清空本机密钥。'),
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        from ..service.tts_transfer import settings_path_issues
+        message = tr('用备份中的配置和脚本更新本机？当前页面未保存的修改将放弃，导入后关闭此页。缺失的 API Key 不会清空本机密钥。')
+        scripts = [(name, item['source']) for name, item in bundle['scripts'].items()]
+        issues = settings_path_issues(bundle['settings'], scripts, include_local_scripts=False)
+        if issues:
+            accepted = dialog.show_path_report(tr('导入 ZIP'), message, issues, confirm=True)
+        else:
+            accepted = QMessageBox.question(dialog, tr('导入 ZIP'), message,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+        if not accepted:
             return
         from ..service.ai_support.migration import scrub, _profiles
         cleaned = scrub(bundle['settings'], _profiles(getattr(config, 'data', {})))
@@ -103,12 +127,8 @@ def import_backup(dialog):
         incoming = dict(bundle['settings'], backup_mode=dialog._backup_mode)
         from ..utils.config_storage import validate_settings
         validate_settings(incoming, importing=True)
-        install_library(bundle['scripts'])
-        config.import_settings(incoming)
-        clear_session_keys()
-        dialog.configuration_loaded = True
-        from ..service.refresh import get_updater
-        get_updater().request()
-        dialog.done(QDialog.DialogCode.Rejected)
+        apply({'settings': incoming, 'paths': {}, 'tts': [], 'scripts': bundle['scripts'], 'ai_keys': {}},
+              config, getattr(config, 'data', {}).get('backup_mode', 'manual'))
+        dialog.finish_configuration_import()
     except (OSError, ValueError, SyntaxError) as error:
         QMessageBox.warning(dialog, tr('导入 ZIP'), str(error))

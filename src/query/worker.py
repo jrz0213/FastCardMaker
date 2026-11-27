@@ -66,7 +66,8 @@ class QueryThread(QThread):
                 results, success_num, missed_css = query_flds(
                     note, self.manager.query_fields,
                     cancelled=lambda: self.exit or not self.manager or not self.manager.is_current_profile(),
-                    include_ai=self.manager.include_ai, mappings=self.manager.query_mappings)
+                    include_ai=self.manager.include_ai, mappings=self.manager.query_mappings,
+                    source_kind=self.manager.source_kind)
                 if not self.exit and self.manager:
                     self.results_ready.emit(note, results, success_num, missed_css)
             except InvalidWordException:
@@ -110,6 +111,7 @@ class QueryWorkerManager(object):
         self.writer = None
         self.background_single = True
         self.include_ai = True
+        self.source_kind = None
         self.cancelled = False
 
     def get_worker(self):
@@ -123,7 +125,8 @@ class QueryWorkerManager(object):
         self.progress.start(max=self.total, min=0)
         self.update_progress()
         if self.total > 1:
-            for _ in range(0, min(config.thread_number, self.total)):
+            workers = 1 if self.source_kind == 'audio' else min(config.thread_number, self.total)
+            for _ in range(workers):
                 self.get_worker()
 
             for worker in self.workers:

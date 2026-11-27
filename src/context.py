@@ -84,7 +84,7 @@ class Config(object):
             shared = None
         expected_hash = fingerprint(shared) if shared is not None else None
         switching_to_auto = self.data.get('backup_mode') == 'manual' and updated.get('backup_mode') == 'auto'
-        publish = (updated.get('backup_mode', 'auto') != 'manual' and not self._sync_paused
+        publish = (updated.get('backup_mode', 'manual') != 'manual' and not self._sync_paused
                    and expected_hash is not None and (expected_hash == self._local_shared_hash or
                    switching_to_auto and expected_hash == self._shared_hash))
         target_hash = fingerprint(updated) if publish else self._shared_hash
@@ -102,8 +102,8 @@ class Config(object):
             except (OSError, ValueError):
                 # The local save succeeded; keep a pending copy for resolution.
                 self._sync_paused = True
-        elif updated.get('backup_mode') == 'manual' and shared is not None and not self._sync_paused:
-            if preferences(shared) == previous_preferences and fingerprint(self._read_shared()) == expected_hash:
+        elif updated.get('backup_mode', 'manual') == 'manual' and shared is not None and not self._sync_paused:
+            if (not shared or preferences(shared) == previous_preferences) and fingerprint(self._read_shared()) == expected_hash:
                 atomic_write(self.path, preferences(portable(updated)))
                 self._shared_hash = fingerprint(self._read_shared())
                 self._write_local(updated, self._shared_hash)
@@ -156,9 +156,9 @@ class Config(object):
         return shared_configuration(self.path)
 
     def settings_difference(self):
-        if self.data.get('backup_mode', 'auto') == 'manual':
-            return []
         remote, local = self.shared_settings(), portable(self.data)
+        if not remote:
+            return []
         # This retired preference no longer carries a user choice.
         remote.pop('backup_api_keys', None)
         local.pop('backup_api_keys', None)
@@ -192,7 +192,7 @@ class Config(object):
         self._sync_paused = False
         runHook('config.update')
 
-    def import_settings(self, settings):
+    def import_settings(self, settings, local_values=None):
         incoming = portable(validate_settings(settings, importing=True))
         if set(incoming) <= {'ai_settings', 'backup_mode', 'backup_api_keys'}:
             incoming = dict(portable(self.data), **incoming)
@@ -201,6 +201,13 @@ class Config(object):
             legacy = deepcopy(settings)
             migrate_backup(legacy, overwrite=True)
         updated = restore_portable(incoming, self.data)
+        if local_values is not None:
+            for key in ('dirs', 'last_folder', 'path', 'dict_path', 'mdx_path',
+                        'script_path', 'script_paths', 'tts_settings'):
+                if key in local_values:
+                    updated[key] = deepcopy(local_values[key])
+            for ident, values in local_values.get('dicts', {}).items():
+                updated.setdefault('dicts', {}).setdefault(ident, {}).update(deepcopy(values))
         self._secure_credentials(updated)
         self._normalize_stars(updated)
         previous = deepcopy(self.data)

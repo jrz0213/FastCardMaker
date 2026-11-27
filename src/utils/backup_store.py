@@ -119,4 +119,4 @@ def preferences(settings):
 def automatic():
     from ..context import config
     data = getattr(config, 'data', {})
-    return not isinstance(data, dict) or data.get('backup_mode', 'auto') != 'manual'
+    return isinstance(data, dict) and data.get('backup_mode', 'manual') == 'auto'

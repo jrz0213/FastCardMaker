@@ -59,6 +59,7 @@ class PortableScriptTests(unittest.TestCase):
     def setUp(self):
         self.host = support.RefactorTests()
         self.host.setUp()
+        self.host.config.data = {'backup_mode': 'auto'}
         self.addCleanup(self.host.doCleanups)
         self.binding = self.host.load('service.dictionary_binding')
         self.root = Path(self.host.mw.pm.profileFolder())

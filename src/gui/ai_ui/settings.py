@@ -10,6 +10,14 @@ from ...service.ai_config import PRESETS, new_profile, profiles, save_profiles, 
 import json
 from ...service.ai_support.parameters import parameters_for, defaults as parameter_defaults, endpoint, protocol, endpoint_protocol
 from ...service.ai_keys import key_store_path
+from ...service.ai_models import MODEL_SOURCES
+from ...service.ai_support import cli
+
+
+def profile_label(name, provider, key):
+    if provider in cli.CLI or key:
+        return name
+    return name + ' (' + tr('缺失 API Key') + ')'
 
 
 class AISettingsDialog(Dialog):
@@ -19,7 +27,7 @@ class AISettingsDialog(Dialog):
         self.items = profiles()
         self._keys_locked = False
         try:
-            self.keys = {item['id']: session_key(item['id']) for item in self.items}
+            self.keys = {item['id']: session_key(item['id']) for item in self.items if item['provider'] not in cli.CLI}
         except ValueError as error:
             QMessageBox.warning(self, tr('API Key 读取失败'), str(error))
             self.keys = {}
@@ -27,7 +35,7 @@ class AISettingsDialog(Dialog):
         self.current = -1
         build_settings_layout(self)
         for item in self.items:
-            self.list.addItem(item['name'] + ('' if self.keys.get(item['id']) else ' (' + tr('缺失 API Key') + ')'))
+            self.list.addItem(profile_label(item['name'], item['provider'], self.keys.get(item['id'])))
         if self.items:
             self.list.setCurrentRow(0)
         else:
@@ -52,7 +60,7 @@ class AISettingsDialog(Dialog):
 
     def retry_credentials(self):
         try:
-            keys = {item['id']: session_key(item['id']) for item in self.items}
+            keys = {item['id']: session_key(item['id']) for item in self.items if item['provider'] not in cli.CLI}
         except ValueError as error:
             QMessageBox.warning(self, tr('API Key 读取失败'), str(error))
             return
@@ -62,7 +70,7 @@ class AISettingsDialog(Dialog):
         self.select_profile(selected)
         self.reset_keys.hide()
         for index, item in enumerate(self.items):
-            self.list.item(index).setText(item['name'] + ('' if keys.get(item['id']) else ' (' + tr('缺失 API Key') + ')'))
+            self.list.item(index).setText(profile_label(item['name'], item['provider'], keys.get(item['id'])))
 
     def toggle_details(self, expanded):
         self.advanced.setVisible(expanded)
@@ -77,8 +85,8 @@ class AISettingsDialog(Dialog):
 
     def update_name(self, text):
         if self.current >= 0:
-            self.list.item(self.current).setText((text.strip() or tr('未命名')) +
-                ('' if self.key.text().strip() else ' (' + tr('缺失 API Key') + ')'))
+            self.list.item(self.current).setText(profile_label(text.strip() or tr('未命名'),
+                                                              self.provider.currentData(), self.key.text().strip()))
 
     def capture(self):
         if self.current < 0:
@@ -124,6 +132,7 @@ class AISettingsDialog(Dialog):
         self.parameters.setPlainText(params if isinstance(params, str) else json.dumps(params, ensure_ascii=False, indent=2))
         self.skill.setPlainText(item.get('skill', ''))
         self._parameter_mode = self.mode.currentData()
+        self._parameter_model = self.model.text().strip()
         self._format_address = self.address.text().strip()
         self.loading = False
         self.refresh_options()
@@ -142,22 +151,61 @@ class AISettingsDialog(Dialog):
             self._format_address = self.address.text().strip()
             self.mode.setCurrentIndex(self.mode.findData(self.interface_format.currentData()))
 
+    def check_cli(self):
+        provider = self.provider.currentData()
+        if provider not in cli.CLI:
+            return
+        path = cli.executable(provider)
+        self.cli_status.setText(tr('已找到 %s') % path if path else
+                                tr('未找到 %s，请安装 CLI 并重启 Anki。') % cli.CLI[provider])
+        if provider == 'claude_cli':
+            url, login = 'https://code.claude.com/docs/en/setup', 'claude auth login'
+        else:
+            url, login = 'https://developers.openai.com/codex/cli/', 'codex login'
+        self.cli_help.setText('<a href="%s">%s</a> · %s <b>%s</b><br>%s' % (
+            url, tr('官方安装指南'), tr('在终端登录'), login,
+            tr('使用 CLI 的身份验证和额度。所选内容将发送给对应服务，插件不保存 CLI 登录凭证。')))
+
+    def reset_parameters(self):
+        defaults = parameter_defaults(self.provider.currentData(), self.mode.currentData(), self.model.text())
+        self.parameters.setFocus()
+        self.parameters.selectAll()
+        self.parameters.insertPlainText(json.dumps(defaults, ensure_ascii=False, indent=2))
+
     def refresh_options(self, *_):
         if self.loading:
             return
         provider = self.provider.currentData()
+        if getattr(self, '_shown_provider', None) != provider:
+            self._shown_provider = provider
+            is_cli = provider in cli.CLI
+            for widget in self.http_widgets:
+                widget.setVisible(not is_cli)
+            if is_cli:
+                self.details.setChecked(False)
+                self.check_cli()
+            self.details.setVisible(not is_cli)
+            self.cli_box.setVisible(is_cli)
+        url = MODEL_SOURCES.get(provider)
+        self.model_catalog.setVisible(bool(url))
+        self.model_catalog.setText('<a href="%s">%s</a>' % (url, tr('官方模型列表')) if url else '')
         self.interface_label.setVisible(provider == 'custom')
         self.interface_row.setVisible(provider == 'custom')
         mode = self.mode.currentData()
         previous = getattr(self, '_parameter_mode', mode)
-        if previous != mode:
+        model = self.model.text().strip()
+        previous_model = getattr(self, '_parameter_model', model)
+        if previous != mode or previous_model != model:
+            previous_defaults = parameter_defaults(provider, previous, previous_model)
+            suggested = parameter_defaults(provider, mode, model)
             try:
                 current = json.loads(self.parameters.toPlainText())
             except ValueError:
                 current = None
-            if current == parameter_defaults(provider, previous):
-                self.parameters.setPlainText(json.dumps(parameter_defaults(provider, mode), ensure_ascii=False, indent=2))
+            if current == previous_defaults and suggested != previous_defaults:
+                self.parameters.setPlainText(json.dumps(suggested, ensure_ascii=False, indent=2))
         self._parameter_mode = mode
+        self._parameter_model = model
         notes = {
             'deepseek': (tr('DeepSeek Responses 使用 reasoning.effort；none 关闭思考，high 表示较高思考强度，支持范围以模型为准。')
                          if mode == 'responses' else tr('DeepSeek Chat 使用 thinking.type 开关思考，reasoning_effort 调整强度。')),
@@ -165,7 +213,7 @@ class AISettingsDialog(Dialog):
                      if mode == 'responses' else tr('Qwen Chat 使用 enable_thinking 开关思考。')) + '\n' +
                     tr('百炼地域或业务空间可能使用专属域名，请填写控制台对应的完整地址。'),
             'gemini': tr('Gemini 默认使用官方 Interactions；generation_config 中填写 temperature 和 thinking_level。minimal 不等于关闭思考，支持范围取决于模型。'),
-            'claude': tr('Claude 默认使用官方 Messages；max_tokens 是输出上限，thinking.type=disabled 是关闭思考的示例。'),
+            'claude': tr('Claude 使用 Messages 接口。max_tokens 限制总输出，部分模型不允许关闭思考或设置温度。'),
         }
         fallback = (tr('Messages 使用 system 和 messages；输出上限使用 max_tokens，其他参数以服务器说明为准。')
                     if mode == 'messages' else tr('Responses 使用 reasoning.effort；Chat 使用 reasoning_effort。'))
@@ -184,6 +232,7 @@ class AISettingsDialog(Dialog):
         self.interface_format.setCurrentIndex(max(0, self.interface_format.findData(mode)))
         self.parameters.setPlainText(json.dumps(parameter_defaults(self.provider.currentData(), mode), ensure_ascii=False, indent=2))
         self._parameter_mode = mode
+        self._parameter_model = ''
         self._format_address = self.address.text().strip()
         self.loading = False
         self.refresh_options()
@@ -219,14 +268,17 @@ class AISettingsDialog(Dialog):
         if self._keys_locked:
             QMessageBox.warning(self, tr('AI 配置未保存'), tr('无法读取系统凭证，请先允许系统访问并重试。原配置未更改。'))
             return
-        if self.provider.currentData() != 'custom':
+        if self.provider.currentData() != 'custom' and self.provider.currentData() not in cli.CLI:
             self.address_edited()
         self.capture()
         try:
             save_profiles(self.items, self.keys)
         except ValueError as error:
-            self.details.setChecked(True)
-            self.parameters.setFocus()
+            if self.provider.currentData() in cli.CLI:
+                self.model.setFocus()
+            else:
+                self.details.setChecked(True)
+                self.parameters.setFocus()
             QMessageBox.warning(self, tr('AI 配置未保存'), str(error))
             return
         super().accept()

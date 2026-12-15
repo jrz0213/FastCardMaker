@@ -55,9 +55,9 @@ def started(profile):
     _request_id.set(uuid4().hex[:10])
     stage('prepare')
     provider = profile.get('provider', 'custom')
-    if provider not in ('openai', 'deepseek', 'gemini', 'claude', 'qwen', 'custom'):
+    if provider not in ('openai', 'deepseek', 'gemini', 'claude', 'qwen', 'custom', 'claude_cli', 'codex_cli'):
         provider = 'custom'
-    mode = profile.get('mode') if profile.get('mode') in ('responses', 'chat', 'messages', 'interactions') else 'unknown'
+    mode = profile.get('mode') if profile.get('mode') in ('responses', 'chat', 'messages', 'interactions', 'cli') else 'unknown'
     skill = profile.get('skill', '')
     logger.info('[AI] request=%s start provider=%s mode=%s skill=%s',
                 _request_id.get(), provider, mode, isinstance(skill, str) and bool(skill.strip()))

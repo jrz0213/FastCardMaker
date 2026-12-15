@@ -43,7 +43,7 @@ LOCAL_MODELS = ('Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice', 'Qwen/Qwen3-TTS-12Hz-1.7
 
 def defaults(provider):
     if provider not in PRESETS:
-        return {'connection': 'local'}
+        return {'connection': 'local-script' if provider == 'custom' else 'local'}
     _, endpoint, models, voice, language, _ = PRESETS[provider]
     return {'connection': 'service', 'endpoint': endpoint, 'model': models[0] if models else '',
             'voice': voice, 'language': language}

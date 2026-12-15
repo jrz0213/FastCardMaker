@@ -206,6 +206,18 @@ class NoteCreationDialog(QDialog):
         self.preview_pages.addWidget(empty)
         self.preview_pages.addWidget(self.preview)
         self.tabs.addTab(self.preview_pages, tr('笔记预览'))
+        self.preview_tools = QWidget()
+        tool_row = QHBoxLayout(self.preview_tools)
+        tool_row.setContentsMargins(0, 0, 0, 0)
+        for label, action in ((tr('全部展开'), self.preview.expandAll),
+                              (tr('全部收起'), self.preview.collapseAll)):
+            button = QToolButton()
+            button.setText(label)
+            button.setAutoRaise(True)
+            button.clicked.connect(action)
+            tool_row.addWidget(button)
+        self.tabs.setCornerWidget(self.preview_tools)
+        self.tabs.currentChanged.connect(self.update_preview_tools)
         self.rows = []
         self.row_views = []
         choices = profile_choices()
@@ -267,8 +279,8 @@ class NoteCreationDialog(QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         buttons = QHBoxLayout()
-        summary = QLabel(tr('共 %s 条笔记') % len(self.cards))
-        buttons.addWidget(summary)
+        self.summary = QLabel(tr('共 %s 条笔记') % len(self.cards))
+        buttons.addWidget(self.summary)
         buttons.addStretch()
         self.generate = QPushButton(tr('生成预览'))
         self.add = QPushButton(tr('确认添加'))
@@ -285,11 +297,17 @@ class NoteCreationDialog(QDialog):
         cancel.clicked.connect(self.reject)
         self.refresh_locks()
 
+    def update_preview_tools(self, *_):
+        self.preview_tools.setVisible(self.tabs.currentWidget() is self.preview_pages
+                                      and self.preview.topLevelItemCount() > 1)
+
     def invalidate(self, *_):
         self.notes = None
         self.add.setEnabled(False)
         self.preview.clear()
         self.preview_pages.setCurrentIndex(0)
+        self.update_preview_tools()
+        self.status.clear()
         self.generate.setDefault(True)
 
     def refresh_locks(self, *_):
@@ -351,7 +369,6 @@ class NoteCreationDialog(QDialog):
         if self.busy or self.token != profile_token():
             return
         self.invalidate()
-        from ..query.ai_runner import AIQueryRunner
         source, content = self.title_target.currentText(), self.content_target.currentText()
         mappings = build_mappings([(name, combo.currentData(), prompt.toPlainText())
                                    for name, combo, prompt in self.rows], source, content,
@@ -376,20 +393,46 @@ class NoteCreationDialog(QDialog):
             return
         self.busy = True
         self.setEnabled(False)
-        try:
-            if any(not m['ignore'] and m['dict_unique'] and not is_ai(m['dict_unique']) for m in mappings):
-                from ..query.worker import QueryWorkerManager
-                dictionary = QueryWorkerManager()
-                dictionary.flush = False
-                dictionary.include_ai = False
-                dictionary.query_mappings = mappings
-                for note in notes:
-                    dictionary.queue.put(note)
-                dictionary.start()
-                dictionary.join()
+        if any(not m['ignore'] and m['dict_unique'] and not is_ai(m['dict_unique']) for m in mappings):
+            from ..query.worker import QueryWorkerManager
+            dictionary = QueryWorkerManager()
+            dictionary.flush = False
+            dictionary.include_ai = False
+            dictionary.query_mappings = mappings
+            for note in notes:
+                dictionary.queue.put(note)
+            dictionary.start()
+
+            def check_dictionary():
+                if dictionary.progress.abort() or not dictionary.is_current_profile():
+                    dictionary.cancelled = True
+                    for worker in dictionary.workers:
+                        worker.exit = True
+                else:
+                    dictionary.update_progress()
+                if any(worker.isRunning() for worker in dictionary.workers):
+                    QTimer.singleShot(50, check_dictionary)
+                    return
+                # Allow queued result signals to update the notes before AI reads them.
+                QTimer.singleShot(0, finish_dictionary)
+
+            def finish_dictionary():
+                dictionary.cancelled |= dictionary.progress.abort()
+                dictionary.progress.finish()
                 if dictionary.errors or dictionary.fails or dictionary.cancelled or self.token != profile_token():
                     self.status.setText(tr('生成失败或已取消，尚未添加笔记，可重试。'))
+                    self.busy = False
+                    self.setEnabled(True)
                     return
+                self.finish_preview(notes, mappings, source, content)
+
+            QTimer.singleShot(50, check_dictionary)
+            return
+        self.finish_preview(notes, mappings, source, content)
+
+    def finish_preview(self, notes, mappings, source, content):
+        from ..query.ai_runner import AIQueryRunner
+        try:
             runner = AIQueryRunner(notes, mappings=mappings, model=self.model, flush=False)
             if runner.validation_errors:
                 self.status.setText('\n'.join(runner.validation_errors))
@@ -407,6 +450,7 @@ class NoteCreationDialog(QDialog):
             self.preview.expandAll()
             self.preview_pages.setCurrentWidget(self.preview)
             self.tabs.setCurrentIndex(1)
+            self.update_preview_tools()
             self.add.setEnabled(True)
             self.add.setDefault(True)
             self.owner.field_positions[str(self.model['id'])] = {'title': source, 'content': content}
@@ -418,13 +462,18 @@ class NoteCreationDialog(QDialog):
     def add_notes(self):
         if self.busy or not self.notes or self.token != profile_token():
             return
-        undo = mw.col.add_custom_undo_entry(tr('AI 批量制卡'))
+        did = self.deck_choice.currentData()
         try:
-            did = self.deck_choice.currentData()
             deck = mw.col.decks.get(did) if did is not None else None
-            if not deck or deck.get('dyn'):
-                self.status.setText(tr('请选择普通目标牌组。'))
-                return
+        except Exception:
+            self.status.setText(tr('请选择普通目标牌组。'))
+            return
+        if not deck or deck.get('dyn'):
+            self.status.setText(tr('请选择普通目标牌组。'))
+            return
+        undo = mw.col.add_custom_undo_entry(tr('AI 批量制卡'))
+        initial_count = len(self.notes)
+        try:
             while self.notes:
                 card, note = self.cards[0], self.notes[0]
                 mw.col.add_note(note, did)
@@ -432,16 +481,26 @@ class NoteCreationDialog(QDialog):
                 self.owner.cards = [c for c in self.owner.cards if c['id'] != card['id']]
                 self.notes.pop(0)
                 self.cards.pop(0)
-                self.owner.save_draft()
-            mw.reset()
-            self.owner.render_cards(self.owner.cards)
-            self.owner.save.setEnabled(bool(self.owner.cards))
+                self.preview.takeTopLevelItem(0)
+                if self.owner.save_draft() is False:
+                    message = tr('笔记已写入 Anki，但草稿保存失败。重新打开历史对话前，请核对已添加的笔记。')
+                    self.owner.status.setText(message)
+                    self.status.setText(message)
+                    return
             self.owner.status.setText(tr('已按字段配置生成并添加到 Anki，可撤销。'))
             self.accept()
         except Exception:
             self.status.setText(tr('操作中断，未添加的主题已保留。'))
         finally:
             mw.col.merge_undo_entries(undo)
+            if len(self.notes) != initial_count:
+                self.summary.setText(tr('共 %s 条笔记') % len(self.notes))
+                self.add.setEnabled(bool(self.notes))
+                self.generate.setEnabled(bool(self.notes))
+                self.update_preview_tools()
+                mw.reset()
+                self.owner.render_cards(self.owner.cards)
+                self.owner.save.setEnabled(bool(self.owner.cards))
 
     def closeEvent(self, event):
         if self.busy:

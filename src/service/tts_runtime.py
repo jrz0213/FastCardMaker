@@ -20,9 +20,35 @@ from pathlib import Path
 PREFIX = 'tts:'
 PLACEHOLDER = re.compile(r'\{\{\s*(?:(sound)\s*[:：]\s*)?([^{}]+?)\s*\}\}', re.IGNORECASE)
 SOUND = re.compile(r'\[sound:[^\]]+\]', re.IGNORECASE)
+GENERATED_SOUND = re.compile(r'\[sound:fastcm\d+_\d{6}\.(?:wav|mp3)\]', re.IGNORECASE)
 _LOCAL_ENGINE = threading.Lock()
 ADAPTER_MISSING_FUNCTION = 9
 ADAPTER_WRONG_PATH = 10
+
+
+def available_python_executables():
+    """Find Python executables on PATH without searching unrelated folders."""
+    found, seen = [], set()
+    pattern = (re.compile(r'python(?:3(?:\.\d+)?)?\.exe$', re.IGNORECASE)
+               if os.name == 'nt' else re.compile(r'python(?:3(?:\.\d+)?)?$'))
+    for folder in os.environ.get('PATH', '').split(os.pathsep):
+        if not folder or not os.path.isabs(folder):
+            continue
+        if os.name == 'nt' and os.path.normcase(folder).endswith(os.path.normcase('Microsoft\\WindowsApps')):
+            continue
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not pattern.fullmatch(entry.name) or not entry.is_file():
+                        continue
+                    path = os.path.abspath(entry.path)
+                    key = os.path.normcase(path)
+                    if key not in seen and os.access(path, os.X_OK):
+                        seen.add(key)
+                        found.append(path)
+        except OSError:
+            continue
+    return sorted(found, key=str.casefold)
 
 
 def is_tts(unique):
@@ -33,10 +59,15 @@ def has_audio(value):
     return bool(SOUND.search(value))
 
 
+def _literal(name):
+    return len(name) >= 2 and (name[0], name[-1]) in (('"', '"'), ('“', '”'))
+
+
 def referenced_fields(template, target):
     if not template.strip():
         return {target}
-    return {match[2].strip() for match in PLACEHOLDER.finditer(template)}
+    return {match[2].strip() for match in PLACEHOLDER.finditer(template)
+            if not (match[1] and _literal(match[2].strip()))}
 
 
 def _tts_profiles(config):
@@ -51,9 +82,10 @@ def _tts_profiles(config):
         return []
     return [item for item in profiles if isinstance(item, dict) and item.get('id') and (
             item.get('connection') == 'service' and item.get('provider') in PRESETS and item.get('has_credentials')
-            or item.get('connection') == 'local' and item.get('python')
-            and (item.get('provider') == 'qwen3' and item.get('model')
-                 or item.get('provider') == 'custom' and (item.get('adapter') or item.get('adapter_file'))))]
+            or item.get('python') and (
+                item.get('connection') == 'local' and item.get('provider') == 'qwen3' and item.get('model')
+                or item.get('connection') == 'local-script' and item.get('provider') == 'custom'
+                and (item.get('adapter') or item.get('adapter_file'))))]
 
 
 def tts_choices(config):
@@ -107,7 +139,8 @@ def command(profile):
     script = Path(profile.get('adapter', '')).expanduser() if custom else worker
     if custom and profile.get('adapter_file'):
         script = managed_script_path(profile['adapter_file'])
-    if not python.is_absolute() or not python.is_file() or not script.is_absolute() or not script.is_file():
+    if (not python.is_absolute() or not python.is_file() or not os.access(python, os.X_OK)
+            or not script.is_absolute() or not script.is_file()):
         raise ValueError(tr('请检查 TTS 配置中的 Python 或适配脚本路径。'))
     command_line = [str(python), '-X', 'utf8', str(worker)]
     if custom:
@@ -137,11 +170,11 @@ def wav_duration(path):
 
 
 def audio_suffix(profile):
-    return '.mp3' if profile.get('provider') == 'custom' and profile.get('audio_format') == 'mp3' else '.wav'
+    return '.wav'
 
 
 def validate_audio(path):
-    if path.suffix.lower() != '.mp3':
+    if detect_audio_suffix(path) == '.wav':
         return wav_duration(path)
     with path.open('rb') as audio:
         tag = audio.read(10)
@@ -171,6 +204,16 @@ def validate_audio(path):
         if len(audio.read(frame_size - 4)) != frame_size - 4:
             raise ValueError('Incomplete MPEG Layer III audio frame.')
     return None
+
+
+def detect_audio_suffix(path):
+    with path.open('rb') as audio:
+        header = audio.read(12)
+    if header[:4] == b'RIFF' and header[8:12] == b'WAVE':
+        return '.wav'
+    if header.startswith(b'ID3') or (len(header) >= 2 and header[0] == 255 and header[1] & 230 == 226):
+        return '.mp3'
+    raise ValueError('Unsupported audio format; expected WAV or MP3.')
 
 
 def adapter_error(code):
@@ -234,20 +277,29 @@ def render_field(config, unique, template, fields, target, cancelled):
     media = Path(media_directory())
     suffix = audio_suffix(profile)
     references = []
+    clips = {}
 
     def field_text(name):
         if name not in fields:
             raise ValueError(tr('语音模板找不到字段：%s') % name)
-        return fields[name]
+        return GENERATED_SOUND.sub('', fields[name]) if name == target else fields[name]
 
     def add_sound(name):
-        raw = SOUND.sub('', field_text(name))
-        spoken = ' '.join(html.unescape(re.sub(r'<[^>]*>', ' ', raw)).split())
+        if _literal(name):
+            spoken = name[1:-1].strip()
+            if not spoken:
+                raise ValueError(tr('请在引号中填写要朗读的文字。'))
+        else:
+            raw = SOUND.sub('', field_text(name))
+            spoken = ' '.join(html.unescape(re.sub(r'<[^>]*>', ' ', raw)).split())
         if not spoken:
             raise ValueError(tr('语音朗读字段为空：%s') % name)
+        if spoken in clips:
+            return clips[spoken]
         filename = f'fastcm{time.time_ns() // 1_000_000}_{secrets.randbelow(1_000_000):06}{suffix}'
         references.append((filename, spoken))
-        return f'[sound:{filename}]'
+        clips[spoken] = f'[sound:{filename}]'
+        return clips[spoken]
 
     if template.strip():
         value = PLACEHOLDER.sub(lambda match: (add_sound if match[1] else field_text)(match[2].strip()), template)
@@ -262,7 +314,7 @@ def render_field(config, unique, template, fields, target, cancelled):
 
     media.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='fastcm-tts-') as directory:
-        for filename, sentence in references:
+        for index, (filename, sentence) in enumerate(references):
             if stopped():
                 return None
             output = Path(directory) / filename
@@ -275,6 +327,12 @@ def render_field(config, unique, template, fields, target, cancelled):
                 return None
             try:
                 validate_audio(output)
+                actual_suffix = detect_audio_suffix(output)
+                if actual_suffix != output.suffix.lower():
+                    actual_filename = str(Path(filename).with_suffix(actual_suffix))
+                    output.rename(output.with_name(actual_filename))
+                    value = value.replace(f'[sound:{filename}]', f'[sound:{actual_filename}]')
+                    references[index] = (actual_filename, sentence)
             except (ValueError, OSError, wave.Error, EOFError) as error:
                 raise ValueError(tr('TTS 未生成可读取的 %s 音频。') % suffix[1:].upper()) from error
         saved = []
@@ -311,8 +369,15 @@ def _adapter_worker(filename):
     functions = runpy.run_path(filename)
     path = payload['output_path']
     result = functions['fastcm_tts'](payload['text'], path)
-    if not isinstance(result, (str, os.PathLike)) or Path(result) != Path(path):
+    requested = Path(path)
+    if not isinstance(result, (str, os.PathLike)):
         raise SystemExit(ADAPTER_WRONG_PATH)
+    returned = Path(result)
+    if returned != requested:
+        if (returned.parent != requested.parent or returned.stem != requested.stem
+                or returned.suffix.lower() not in ('.wav', '.mp3') or requested.exists()):
+            raise SystemExit(ADAPTER_WRONG_PATH)
+        returned.replace(requested)
 
 
 def _qwen_worker():

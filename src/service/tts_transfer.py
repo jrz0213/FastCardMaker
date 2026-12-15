@@ -13,7 +13,7 @@ from ..translations import text as tr
 
 FORMAT = 'fastcm-tts'
 PROFILE_FIELDS = ('name', 'provider', 'connection', 'endpoint', 'model', 'voice', 'device',
-                  'python', 'parameters', 'adapter', 'language', 'audio_format')
+                  'python', 'parameters', 'adapter', 'language')
 PATH_KEYS = {'path', 'file', 'dir', 'folder', 'ref_audio', 'reference_audio', 'python', 'adapter', 'script_paths'}
 FILE_KEYS = {'python', 'adapter', 'ref_audio', 'reference_audio', 'mdx_path', 'dict_path', 'script_path'}
 SECRET_KEYS = {'keys', 'key', 'secret', 'token', 'headers', 'authorization', 'credential_backup'}
@@ -131,7 +131,7 @@ def path_issues(profiles, included=None, read_scripts=False):
     issues = []
     included = included or {}
     for item in profiles:
-        if item.get('connection') != 'local':
+        if item.get('connection') not in ('local', 'local-script'):
             continue
         name = item.get('name', 'TTS')
         candidates = []
@@ -276,14 +276,12 @@ def parse(document):
         if any(not isinstance(value, str) for key, value in item.items() if key != 'parameters'):
             raise ValueError(invalid)
         provider = item.get('provider')
-        mode = 'service' if provider in tts_cloud.PRESETS else 'local'
+        mode = 'service' if provider in tts_cloud.PRESETS else 'local-script' if provider == 'custom' else 'local'
         if (not item.get('name', '').strip() or provider not in (*tts_cloud.PRESETS, 'qwen3', 'custom')
                 or item.get('connection') != mode):
             raise ValueError(invalid)
         item = {**tts_cloud.defaults(provider), **item}
         item['parameters'] = parse_parameters(item.get('parameters', {}))
-        if item.get('audio_format', 'wav') not in ('wav', 'mp3'):
-            raise ValueError(invalid)
         secrets = entry.get('credentials', {})
         if (not isinstance(secrets, dict) or any(key not in ('key', 'secret', 'token') or
                 not isinstance(value, str) for key, value in secrets.items()) or secrets and mode != 'service'):

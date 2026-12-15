@@ -11,6 +11,119 @@ import test_modularization as support
 
 
 class AITests(unittest.TestCase):
+    def test_cli_profiles_do_not_store_or_read_api_keys(self):
+        ai = self.load('service.ai')
+        profiles = [self.settings.new_profile(p) for p in ('claude_cli', 'codex_cli')]
+        for profile in profiles:
+            profile.update(base_url='https://example.test/', parameters={'temperature': 9})
+        self.settings.save_profiles(profiles, {p['id']: 'discard-me' for p in profiles})
+        self.assertEqual(self.load('service.ai_store').read_settings()['keys'], {})
+        with patch.object(ai, 'session_key', side_effect=AssertionError('CLI has no API key')):
+            for choice in self.settings.profile_choices():
+                self.assertNotIn('API Key', choice['title'])
+                snapshot = ai.snapshot_connection(choice['unique'])
+                self.assertEqual(snapshot.key, '')
+                self.assertEqual(snapshot.profile['mode'], 'cli')
+                self.assertEqual(snapshot.profile['base_url'], '')
+                self.assertEqual(snapshot.profile['parameters'], {})
+        for model in ('--tools', 'a --model foo', 'foo\nbar', 'x&echo'):
+            with self.assertRaises(ValueError):
+                self.settings.validate_profile(dict(profiles[0], model=model))
+
+    def test_cli_requests_use_stdin_and_only_return_completed_text(self):
+        ai = self.load('service.ai')
+        cli = self.load('service.ai_support.cli')
+        history = [{'role': 'assistant', 'content': 'previous'}]
+        script = """
+import json, sys
+data = json.loads(sys.stdin.buffer.read().split(b'\\n', 1)[1])
+assert data['messages'][0]['content'] == 'previous'
+assert data['messages'][1]['content'] == 'test 中文'
+assert data['instructions'] == 'skill\\n\\ninstructions'
+for e in json.loads(sys.argv[1]):
+    print(json.dumps(e))
+"""
+        for provider, events in (
+            ('claude_cli', [
+                {'type': 'stream_event', 'event': {'delta': {'type': 'thinking_delta', 'thinking': 'private'}}},
+                {'type': 'stream_event', 'event': {'delta': {'type': 'text_delta', 'text': '答案'}}},
+                {'type': 'result', 'subtype': 'success', 'result': '答案'}]),
+            ('codex_cli', [
+                {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'working'}},
+                {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '答案'}},
+                {'type': 'turn.completed'}]),
+        ):
+            deltas = []
+            profile = dict(self.settings.new_profile(provider), skill='skill')
+            args = cli.command(provider, 'test-cli', '')
+            self.assertNotIn('--model', args)
+            if provider == 'claude_cli':
+                self.assertEqual(args[args.index('--tools') + 1], '')
+                self.assertIn('--no-session-persistence', args)
+            else:
+                self.assertIn('read-only', args)
+                self.assertEqual(args[-1], '-')
+            with patch.object(cli, 'executable', return_value='test-cli'), \
+                    patch.object(cli, 'command', return_value=[sys.executable, '-c', script, json.dumps(events)]), \
+                    patch.object(ai, '_requests_limit') as limiter, patch.object(ai, '_send') as send:
+                reply = ai.request_ai_text('unused', 'test 中文', 'instructions',
+                    connection=ai.AIConnection(profile, ''), history=history, on_delta=deltas.append)
+                self.assertEqual(reply, '答案')
+                self.assertEqual(deltas, ['答案'])
+                send.assert_not_called()
+                limiter.release.assert_called_once()
+
+    def test_cli_cancellation_timeout_missing_and_incomplete_reply(self):
+        ai = self.load('service.ai')
+        cli = self.load('service.ai_support.cli')
+        profile = self.settings.new_profile('claude_cli')
+        with patch.object(cli, 'executable', return_value=None), self.assertRaises(ai.AIError) as error:
+            ai.request_ai_text('unused', 'test', '', connection=ai.AIConnection(profile, ''))
+        self.assertEqual(error.exception.code, 'cli_missing')
+        for script, timeout, cancel, code in (
+            ('import time; time.sleep(10)', 0.15, None, 'read_timeout'),
+            ('import time; time.sleep(10)', 9, lambda: True, 'cancelled'),
+            ('print(123)', 5, None, 'cli_failed'),
+            ('print(\'{"type":"result","subtype":"success","result":"partial"}\'); exit(1)', 5, None, 'cli_failed'),
+            ('print(\'{"type":"result","subtype":"error","result":"private"}\')', 5, None, 'cli_failed'),
+        ):
+            with self.assertRaises(ai.AIError) as error:
+                cli._exchange([sys.executable, '-c', script], 'claude_cli', {'text':'x' * 90000},
+                              str(Path.cwd()), timeout, cancel, None)
+            self.assertEqual(error.exception.code, code)
+            self.assertNotIn('private', str(error.exception))
+
+    def test_text_model_catalog_limits_and_legacy_choices(self):
+        models = self.load('service.ai_models')
+        self.assertEqual(set(models.MODEL_SUGGESTIONS), set(self.settings.PRESETS))
+        for provider, current in models.MODEL_SUGGESTIONS.items():
+            self.assertLessEqual(len(current), 10)
+            all_ids = current + models.OTHER_MODELS[provider]
+            self.assertEqual(len(set(all_ids)), len(all_ids))
+        self.assertIn('gpt-6.3-astra', models.MODEL_SUGGESTIONS['openai'])
+        self.assertIn('qwen4-35b-a3b', models.MODEL_SUGGESTIONS['qwen'])
+        for provider, old in [('qwen', 'qwen3.6-flash'), ('openai', 'gpt-5.6-luna'),
+                              ('gemini', 'gemini-4-argon')]:
+            self.assertIn(old, models.OTHER_MODELS[provider])
+
+    def test_selected_models_use_compatible_parameters(self):
+        params = self.load('service.ai_support.parameters')
+        ai = self.load('service.ai')
+        for provider, model, expected in (
+            ('openai', 'gpt-6.3-astra', {'reasoning': {'effort': 'low'}, 'stream': True}),
+            ('claude', 'claude-opus-5-5', {'stream': True, 'max_tokens': 4096}),
+            ('gemini', 'gemini-4-carbon', {'stream': True, 'generation_config': {'thinking_level': 'low'}}),
+            ('qwen', 'qwen4-35b-a3b', params.defaults('qwen', 'responses')),
+        ):
+            profile = self.settings.new_profile(provider)
+            profile.update(model=model, parameters=params.defaults(provider, profile['mode'], model))
+            self.assertEqual(profile['parameters'], expected)
+            payload = ai.request_payload(profile, 'hi')
+            self.assertEqual(payload['model'], model)
+            for key, value in expected.items():
+                self.assertEqual(payload[key], value)
+        self.assertEqual(params.defaults('openai', 'chat', 'gpt-6.3-astra')['reasoning_effort'], 'low')
+
     def test_custom_format_survives_save_and_controls_request_and_authentication(self):
         ai = self.load('service.ai')
         for mode in ('chat', 'responses', 'messages'):

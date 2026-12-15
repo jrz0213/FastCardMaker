@@ -3,6 +3,8 @@ import json
 from urllib.parse import urlsplit
 from copy import deepcopy
 from ...translations import text as tr
+from .capabilities import CLAUDE_ADAPTIVE, GEMINI_MIN_LOW, OPENAI_REQUIRES_REASONING
+from .cli import CLI
 
 INTERFACE_FORMATS = {'chat': 'Chat Completions', 'responses': 'Responses', 'messages': 'Messages'}
 
@@ -16,7 +18,26 @@ def endpoint_protocol(address):
     return None
 
 
-def defaults(provider, mode):
+def defaults(provider, mode, model=''):
+    """Suggest compatible settings in the editor. Never filter user JSON on send."""
+    if provider in CLI:
+        return {}
+    model = model.strip().lower()
+    if provider == 'openai' and model.startswith(OPENAI_REQUIRES_REASONING):
+        if mode == 'responses':
+            return {'stream': True, 'reasoning': {'effort': 'low'}}
+        if mode == 'chat':
+            return {'stream': True, 'reasoning_effort': 'low'}
+    if provider == 'claude' and model.startswith(CLAUDE_ADAPTIVE + ('claude-haiku-5-5',)):
+        if mode == 'messages':
+            return {'stream': True, 'max_tokens': 4096}
+        if mode == 'chat':
+            return {'stream': True}
+    if provider == 'gemini' and model.startswith(GEMINI_MIN_LOW):
+        if mode == 'interactions':
+            return {'stream': True, 'generation_config': {'thinking_level': 'low'}}
+        if mode == 'chat':
+            return {'stream': True, 'reasoning_effort': 'low'}
     if mode == 'interactions':
         return {'stream': True, 'generation_config': {'temperature': 1, 'thinking_level': 'minimal'}}
     if mode == 'messages':
@@ -81,6 +102,8 @@ def parameters_for(profile):
 
 
 def endpoint(profile):
+    if profile.get('provider') in CLI:
+        return ''
     address = profile.get('base_url', '').rstrip('/')
     if profile.get('endpoint_url') or address.endswith(('/responses', '/chat/completions', '/interactions', '/messages')):
         return address
@@ -89,6 +112,8 @@ def endpoint(profile):
 
 def protocol(profile):
     """Explicit custom format wins; otherwise infer from the full endpoint."""
+    if profile.get('provider') in CLI:
+        return 'cli'
     chosen = profile.get('interface_format')
     if profile.get('provider') == 'custom' and chosen:
         if chosen not in INTERFACE_FORMATS:

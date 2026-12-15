@@ -17,9 +17,10 @@ from aqt import mw
 from ..translations import text as tr
 from aqt.qt import *
 from ..service.ai import request_ai_text, snapshot_connection
-from ..service.ai_config import profile_choices
+from ..service.ai_config import CLI, profile_choices
 from ..utils.media import profile_token
 from ..utils.markdown import markdown_to_html
+from .options_widgets import NoScrollComboBox
 
 
 class ChatText(QTextBrowser):
@@ -78,22 +79,21 @@ class DeckCreator(QDialog):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
         toolbar = QHBoxLayout()
-        settings = QPushButton(tr('插件设置'))
-        settings.clicked.connect(self.open_configuration)
-        topics = QPushButton('查看当前主题')
-        topics.clicked.connect(self.show_topics)
-        toolbar.addWidget(settings)
-        topics.hide()
+        self.settings_button = QPushButton(tr('插件设置'))
+        self.settings_button.clicked.connect(self.open_configuration)
+        self.ai_settings_button = QPushButton(tr('AI 设置'))
+        self.ai_settings_button.clicked.connect(self.open_ai_settings)
         toolbar.addWidget(QLabel(tr('内容类型')))
-        self.creation_mode = QComboBox()
+        self.creation_mode = NoScrollComboBox()
         self.creation_mode.addItem(tr('主题讲解'), 'topics')
         self.creation_mode.addItem(tr('问答'), 'qa')
         toolbar.addWidget(self.creation_mode)
         toolbar.addStretch()
+        toolbar.addWidget(self.ai_settings_button)
+        toolbar.addWidget(self.settings_button)
         layout.addLayout(toolbar)
         self.settings_dialog = QDialog(self)
         self.settings_dialog.setWindowTitle('对话与制卡配置')
-        settings_layout = QVBoxLayout(self.settings_dialog)
         form = QGridLayout()
         form.setHorizontalSpacing(16)
         form.setVerticalSpacing(8)
@@ -107,9 +107,11 @@ class DeckCreator(QDialog):
             widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             form.addWidget(cell, row, column)
         form.setColumnStretch(0, 1)
-        self.profile = QComboBox()
+        self.profile = NoScrollComboBox()
+        self.profile.currentTextChanged.connect(self.profile.setToolTip)
         for item in profile_choices():
             self.profile.addItem(item['title'], item['unique'])
+        self.profile.setPlaceholderText(tr('请选择 AI 配置'))
         self.profile.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.profile.setMinimumContentsLength(12)
         add_control(0, 0, tr('AI 配置'), self.profile)
@@ -131,6 +133,7 @@ class DeckCreator(QDialog):
         self.count = QSpinBox()
         self.count.setRange(0, 100)
         self.count.setValue(0)
+        self.count.installEventFilter(self)
         add_control(0, 1, tr('初始笔记数'), self.count)
         layout.addLayout(form)
         self.load_history = QPushButton(tr('历史对话'))
@@ -140,7 +143,7 @@ class DeckCreator(QDialog):
         self.original_dialog.setWindowTitle(tr('原始材料'))
         self.original_dialog.resize(650, 450)
         original_layout = QVBoxLayout(self.original_dialog)
-        self.original_mode = QComboBox()
+        self.original_mode = NoScrollComboBox()
         self.original_mode.addItem(tr('仅首次发送'), 'first')
         self.original_mode.addItem(tr('每次发送'), 'always')
         original_layout.addWidget(QLabel(tr('原始材料发送方式')))
@@ -192,7 +195,14 @@ class DeckCreator(QDialog):
         self.message = QPlainTextEdit()
         self.message.setPlaceholderText(tr('输入一段文字或主题；也可以继续要求 AI 修改方案。'))
         line_height = self.message.fontMetrics().lineSpacing()
-        self.message.setFixedHeight(line_height * 5 + 16)
+        self.message.setFixedHeight(line_height * 2 + 16)
+        def fit_message():
+            lines = self.message.document().blockCount()
+            # Wrapped text contributes visual lines as well as explicit newlines.
+            lines = max(lines, self.message.document().lineCount())
+            self.message.setFixedHeight(line_height * max(2, min(5, lines)) + 16)
+        self.message.textChanged.connect(fit_message)
+        self.message.installEventFilter(self)
         input_tools = QHBoxLayout()
         original_button = QPushButton(tr('原始材料'))
         original_button.clicked.connect(self.original_dialog.show)
@@ -202,13 +212,14 @@ class DeckCreator(QDialog):
         self.creation_mode.currentIndexChanged.connect(self.update_mode_labels)
         all_topics.clicked.connect(self.list_current_topics)
         input_tools.addWidget(all_topics)
-        input_tools.addStretch()
         self.scope.setWordWrap(True)
+        self.scope.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         input_tools.addWidget(self.scope, 1)
         layout.addLayout(input_tools)
         layout.addWidget(self.message)
         row = QHBoxLayout()
         self.send = QPushButton(tr('发给 AI'))
+        self.send.setToolTip(QKeySequence('Ctrl+Return').toString(QKeySequence.SequenceFormat.NativeText))
         self.generate = QPushButton('第一步：生成主题与内容')
         self.save = QPushButton(tr('预览并添加笔记'))
         self.save.setEnabled(False)
@@ -216,6 +227,12 @@ class DeckCreator(QDialog):
         self.generate.clicked.connect(lambda: self.request(True))
         self.save.clicked.connect(self.add_cards)
         self.generate.hide()
+        self.request_controls = (self.generate, self.profile, self.count, self.load_history,
+                                 self.model_combo, self.mapping_combo, self.creation_mode,
+                                 self.ai_settings_button, self.settings_button, self.all_topics_button)
+        for button in (self.ai_settings_button, self.settings_button, self.load_history,
+                       original_button, self.all_topics_button):
+            button.setAutoDefault(False)
         row.addStretch()
         for button in (self.save, self.send):
             button.setMinimumHeight(34)
@@ -244,6 +261,15 @@ class DeckCreator(QDialog):
         self.all_topics_button.setText(tr('查看所有问答') if qa else tr('查看所有主题'))
         self.message.setPlaceholderText(tr('输入材料或概念，生成问题和答案；也可以提出修改意见。') if qa else tr('输入材料或概念，整理主题与知识内容；也可以提出修改意见。'))
 
+    def open_ai_settings(self):
+        if self.busy:
+            return
+        from .ai_settings import AISettingsDialog
+        dialog = AISettingsDialog(self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.refresh_profiles()
+        dialog.deleteLater()
+
     def open_configuration(self):
         if self.busy:
             self.status.setText(tr('请等待当前生成完成后修改配置。'))
@@ -255,15 +281,24 @@ class DeckCreator(QDialog):
         from .configuration_style import style_note_types
         style_note_types(self.model_combo)
         self.refresh_mappings()
+        self.refresh_profiles()
+
+    def refresh_profiles(self):
         current = self.profile.currentData()
-        self.profile.blockSignals(True)
+        was_empty = self.profile.count() == 0
+        blocker = QSignalBlocker(self.profile)
         self.profile.clear()
         for item in profile_choices():
             self.profile.addItem(item['title'], item['unique'])
-        index = self.profile.findData(current)
-        if index >= 0:
-            self.profile.setCurrentIndex(index)
-        self.profile.blockSignals(False)
+        # Never silently send the next message to a different provider after deletion.
+        index = self.profile.findData(current) if current else -1
+        if was_empty and self.profile.count() == 1:
+            index = 0
+        self.profile.setCurrentIndex(index)
+        blocker.unblock()
+        self.profile.setToolTip(self.profile.currentText())
+        if current and self.profile.currentIndex() < 0:
+            self.status.setText(tr('AI 配置已删除，请重新选择。'))
 
     def list_current_topics(self):
         if self.busy:
@@ -446,7 +481,7 @@ class DeckCreator(QDialog):
 
     def save_draft(self):
         if self.token != profile_token():
-            return
+            return False
         if not self.history and not self.cards and not self.original.toPlainText().strip() and not self.message.toPlainText().strip():
             return
         data = dict(version=1, cards=self.cards, history=self.history, next_id=self.next_id,
@@ -458,13 +493,15 @@ class DeckCreator(QDialog):
         try:
             payload = json.dumps(data, ensure_ascii=False, indent=2)
             if path.exists() and path.read_text(encoding='utf-8') == payload:
-                return
+                return True
             path.parent.mkdir(parents=True, exist_ok=True)
             temporary = path.with_suffix('.tmp')
             temporary.write_text(payload, encoding='utf-8')
             os.replace(temporary, path)
+            return True
         except OSError:
             self.status.setText(tr('草稿保存失败，请检查本地存储空间。'))
+            return False
 
     def restore_draft(self, path=None):
         path = path or self.draft_path
@@ -574,6 +611,15 @@ class DeckCreator(QDialog):
             item.setSizeHint(0, QSize(width, height + 10))
 
     def eventFilter(self, watched, event):
+        if watched is getattr(self, 'count', None) and event.type() == QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        if (watched is getattr(self, 'message', None) and event.type() == QEvent.Type.KeyPress
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and event.modifiers() == Qt.KeyboardModifier.ControlModifier):
+            if not self.busy and not event.isAutoRepeat():
+                self.send.click()
+            return True
         if hasattr(self, 'preview') and watched is self.preview.viewport() and event.type() == QEvent.Type.Resize:
             QTimer.singleShot(0, self.resize_topic_contents)
         return super().eventFilter(watched, event)
@@ -751,38 +797,78 @@ class DeckCreator(QDialog):
     def import_history(self):
         if self.busy:
             return
-        self.save_draft()
+        if self.save_draft() is False:
+            return
         root = self.conversation_root()
         paths = sorted(root.glob('*.json'), key=lambda p: p.stat().st_mtime, reverse=True)
-        labels = []
-        for path in paths:
-            title = ''
-            try:
-                data = json.loads(path.read_text(encoding='utf-8'))
-                title = data.get('original', '').replace('\n', ' ')[:45]
-            except (OSError, ValueError, AttributeError):
-                title = '无法读取'
-            labels.append('%s · %s' % (path.stem, title))
         dialog = QDialog(self)
         dialog.setWindowTitle(tr('历史对话'))
         dialog.resize(800, 500)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel(tr('全部历史对话（共 %s 条）') % len(paths)))
+        summary = QLabel()
+        layout.addWidget(summary)
         records = QListWidget()
         records.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        for label, path in zip(labels, paths):
-            item = QListWidgetItem(label, records)
+        items_by_path = {}
+        for path in paths:
+            item = QListWidgetItem(path.stem, records)
             item.setData(Qt.ItemDataRole.UserRole, str(path))
+            items_by_path[path] = item
         layout.addWidget(records)
+
+        titles = SimpleQueue()
+        closed = Event()
+
+        def read_titles():
+            for path in paths:
+                if closed.is_set():
+                    return
+                try:
+                    data = json.loads(path.read_text(encoding='utf-8'))
+                    title = data.get('original', '').replace('\n', ' ')[:45]
+                except (OSError, ValueError, AttributeError):
+                    title = tr('无法读取')
+                titles.put((path, title))
+            titles.put(None)
+
+        timer = QTimer(dialog)
+
+        def show_titles():
+            while not titles.empty():
+                result = titles.get()
+                if result is None:
+                    timer.stop()
+                    return
+                path, title = result
+                item = items_by_path.get(path)
+                if item is not None and title:
+                    item.setText(f'{path.stem} · {title}')
+
+        timer.timeout.connect(show_titles)
+        timer.start(50)
+        Thread(target=read_titles, daemon=True).start()
         row = QHBoxLayout()
         load = QPushButton(tr('加载选中'))
         delete = QPushButton(tr('删除选中'))
         clear = QPushButton(tr('清空全部'))
         open_folder = QPushButton(tr('打开文件夹'))
         open_folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(root))))
-        for button in (load, delete, clear, open_folder):
+        row.addWidget(open_folder)
+        row.addStretch(1)
+        for button in (clear, delete, load):
             row.addWidget(button)
         layout.addLayout(row)
+
+        def update_actions():
+            selected = len(records.selectedItems())
+            summary.setText(tr('全部历史对话（共 %s 条）') % records.count())
+            load.setEnabled(selected == 1)
+            delete.setEnabled(selected > 0)
+            clear.setEnabled(records.count() > 0)
+
+        records.itemSelectionChanged.connect(update_actions)
+        update_actions()
+
         def open_selected():
             items = records.selectedItems()
             if len(items) == 1:
@@ -802,14 +888,21 @@ class DeckCreator(QDialog):
                         attachment.unlink(missing_ok=True)
                     if path == self.draft_path:
                         self.draft_path = root / (datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid4().hex[:8] + '.json')
+                    items_by_path.pop(path, None)
                     records.takeItem(records.row(item))
                 except OSError:
                     QMessageBox.warning(dialog, tr('删除失败'), tr('记录无法删除，请检查文件权限。'))
+            update_actions()
+
         load.clicked.connect(open_selected)
         records.itemDoubleClicked.connect(lambda *_: open_selected())
         delete.clicked.connect(lambda: remove(False))
         clear.clicked.connect(lambda: remove(True))
-        dialog.exec()
+        try:
+            dialog.exec()
+        finally:
+            closed.set()
+            timer.stop()
 
     def paste_history(self):
         if self.busy:
@@ -852,15 +945,29 @@ class DeckCreator(QDialog):
         if self.busy:
             self.stop_generation()
             return
-        if self.busy or not self.profile.currentData():
-            self.status.setText(tr('请先在选项中配置 AI。'))
+        if not self.profile.currentData():
+            self.status.setText(tr('请选择 AI 配置，或点击「AI 设置」新增配置。'))
+            (self.profile if self.profile.count() else self.ai_settings_button).setFocus()
             return
         if not self.cards and self.next_id == 1 and self.count.value() == 0:
             self.status.setText(tr('请先填写笔记数（1～100）。'))
             self.count.setFocus()
+            self.count.selectAll()
             return
         message = self.message.toPlainText().strip()
-        if not message and not (generate and self.history):
+        if not message and not (generate and not self.history and self.original.toPlainText().strip()):
+            self.status.setText(tr('请先填写要发送的消息。'))
+            self.message.setFocus()
+            return
+        try:
+            connection = snapshot_connection(self.profile.currentData())
+        except ValueError:
+            self.status.setText(tr('无法读取系统凭证，请先允许系统访问并重试。原配置未更改。'))
+            return
+        if not connection.profile or (connection.profile.get('provider') not in CLI and not connection.key):
+            self.status.setText(tr('未填写 API Key，请打开 AI 设置。') if connection.profile else
+                                tr('AI 配置已删除，请重新选择。'))
+            self.ai_settings_button.setFocus()
             return
         if not self.original.toPlainText().strip() and not self.history and message:
             self.original.setPlainText(message)
@@ -906,9 +1013,6 @@ class DeckCreator(QDialog):
             sent_cards = [self.selected_versions.get(c['id'], c) for c in self.cards if c['id'] in selected] if selected else self.cards
             prompt += '\n待处理主题：' + json.dumps(sent_cards, ensure_ascii=False)
             prompt += '\n选中编号：' + json.dumps(selected)
-        connection = snapshot_connection(self.profile.currentData())
-        if connection.profile is not None:
-            connection.profile['timeout'] = 600
         unique, expected = self.profile.currentData(), self.count.value()
         # Selected edits are self-contained: old transcripts contain the entire plan.
         history = [] if selected else [{'role': turn['role'], 'content': turn['content']} for turn in self.history]
@@ -935,9 +1039,9 @@ class DeckCreator(QDialog):
         self.request_cancelled = request_cancelled
         def is_cancelled():
             return self.cancelled.is_set() or request_cancelled.is_set()
-        for widget in (self.send, self.generate, self.profile, self.count, self.load_history, self.model_combo, self.mapping_combo, self.creation_mode):
+        for widget in self.request_controls:
             widget.setEnabled(False)
-        self.send.setEnabled(True)
+        self.send.setToolTip('')
         self.send.setText(tr('停止生成'))
         self.add_message('user', message or '请生成主题。')
         if selected:
@@ -1073,7 +1177,9 @@ class DeckCreator(QDialog):
             self.busy = False
             self.request_cancelled = None
             self.send.setText(tr('发给 AI'))
-            for widget in (self.send, self.generate, self.profile, self.count, self.load_history, self.model_combo, self.mapping_combo, self.creation_mode):
+            self.send.setEnabled(True)
+            self.send.setToolTip(QKeySequence('Ctrl+Return').toString(QKeySequence.SequenceFormat.NativeText))
+            for widget in self.request_controls:
                 widget.setEnabled(True)
             if request_cancelled.is_set():
                 live_title.setText(tr('AI · 已停止，临时内容未写入主题'))

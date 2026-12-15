@@ -6,6 +6,7 @@ from ...service.ai_config import PRESETS
 from ...service.ai_keys import key_store_path
 from ...service.ai_support.parameters import INTERFACE_FORMATS
 from ..model_input import ModelInput
+from ..options_widgets import NoScrollComboBox
 from ..flow_layout import FlowLayout
 from ..help_widgets import with_help
 from ..masked_key import MaskedKeyEdit
@@ -17,6 +18,7 @@ def build_settings_layout(self):
     self.list = QListWidget()
     self.list.setMinimumWidth(220)
     self.list.setMaximumWidth(300)
+    self.list.setStyleSheet('QListWidget::item { padding: 6px 4px; }')
     body.addWidget(self.list)
     panel = QWidget()
     panel_layout = QVBoxLayout(panel)
@@ -25,7 +27,7 @@ def build_settings_layout(self):
     basic_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
     panel_layout.addLayout(basic_form)
     self.loading = False
-    self.provider = QComboBox()
+    self.provider = NoScrollComboBox()
     for key, (name, _, _) in PRESETS.items():
         self.provider.addItem(name, key)
     self.name = QLineEdit()
@@ -42,10 +44,11 @@ def build_settings_layout(self):
     self.mode.addItem('Chat Completions API', 'chat')
     self.mode.addItem('Gemini Interactions API', 'interactions')
     self.mode.addItem('Claude Messages API', 'messages')
+    self.mode.addItem('CLI', 'cli')
     # Retain the internal value for old profile handling; the URL selects it.
     self.mode.setParent(self)
     self.mode.hide()
-    self.interface_format = QComboBox()
+    self.interface_format = NoScrollComboBox()
     for value, label in INTERFACE_FORMATS.items():
         self.interface_format.addItem(label, value)
     self.interface_format.currentIndexChanged.connect(self.interface_changed)
@@ -53,16 +56,46 @@ def build_settings_layout(self):
     self.send_mode.addItem(tr('逐字段发送（默认）'), 'field')
     self.send_mode.addItem(tr('按笔记合并发送'), 'note')
     self.send_mode.setToolTip(tr('合并同一笔记使用此 AI 配置的字段，一次回复后分别填入。'))
+    self.http_widgets = []
     for label, widget in [(tr('服务预设'), self.provider), (tr('配置名称'), self.name),
                           (tr('API 地址'), self.address),
                           ('API Key', self.key), (tr('调用模型'), self.model)]:
+        if widget is self.model:
+            widget = QHBoxLayout()
+            widget.addWidget(self.model, 1)
+            self.model_catalog = QLabel()
+            self.model_catalog.setOpenExternalLinks(True)
+            widget.addWidget(self.model_catalog)
         if widget is self.address:
             widget = with_help(widget, tr('AI 连接说明'), tr(
                 '填写完整 API 地址，包含域名后的接口路径，插件按地址识别协议。模型名称必须是该服务实际提供的模型 ID。'
                 '预设只是起点，可按自己的服务修改地址和模型。\n\n'
                 'API Key 点击确定后保存到本机系统凭证库，换设备后重新填写。'
                 '切换字段的 AI 连接不会修改该字段的提示词。'))
+        if widget is self.key or label == tr('API 地址'):
+            label = QLabel(label)
+            self.http_widgets.extend((label, widget))
         basic_form.addRow(label, widget)
+    self.cli_box = QWidget()
+    cli_layout = QVBoxLayout(self.cli_box)
+    cli_layout.setContentsMargins(0, 0, 0, 0)
+    cli_row = QHBoxLayout()
+    self.cli_status = QLabel()
+    self.cli_status.setTextFormat(Qt.TextFormat.PlainText)
+    self.cli_status.setWordWrap(True)
+    self.cli_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    cli_row.addWidget(self.cli_status, 1)
+    check = QPushButton(tr('重新检测'))
+    check.setAutoDefault(False)
+    check.clicked.connect(self.check_cli)
+    cli_row.addWidget(check)
+    cli_layout.addLayout(cli_row)
+    self.cli_help = QLabel()
+    self.cli_help.setWordWrap(True)
+    self.cli_help.setOpenExternalLinks(True)
+    cli_layout.addWidget(self.cli_help)
+    basic_form.addRow(self.cli_box)
+    self.cli_box.hide()
     self.interface_label = QLabel(tr('接口格式'))
     self.interface_row = with_help(self.interface_format, tr('接口格式说明'), tr(
         '选择服务器支持的 Chat Completions、Responses 或 Messages。标准地址后缀可自动识别，特殊路径按所选格式发送。'
@@ -120,7 +153,16 @@ def build_settings_layout(self):
         '可填写完整 JSON 对象或键值片段，例如 "temperature": 1, "top_p": 1。'
         '不同服务／模型支持的参数不同，请参考下方服务备注，不支持的参数需删除。'
         '模型、消息正文和认证信息由插件填写，不能在这里覆盖。\n\n')
-    form.addRow(with_help(QLabel(tr('参数说明')), tr('自由参数说明'), lambda: parameters_help + self.hint.text()))
+    tools = QHBoxLayout()
+    tools.addWidget(with_help(QLabel(tr('参数说明')), tr('自由参数说明'), lambda: parameters_help + self.hint.text()),
+                    0, Qt.AlignmentFlag.AlignLeft)
+    tools.addStretch()
+    self.restore_parameters = QPushButton(tr('恢复推荐参数'))
+    self.restore_parameters.setAutoDefault(False)
+    self.restore_parameters.setToolTip(tr('仅替换当前配置的自由参数，可在编辑框中撤销。'))
+    self.restore_parameters.clicked.connect(self.reset_parameters)
+    tools.addWidget(self.restore_parameters)
+    form.addRow(tools)
     panel_layout.addWidget(self.advanced)
     self.advanced.hide()
     self.details.toggled.connect(self.toggle_details)

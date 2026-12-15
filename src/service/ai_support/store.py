@@ -8,6 +8,7 @@ from ...context import config
 from ...translations import text as tr
 from ...utils.ai_archive import cache_path, read_cache, write_cache
 from . import credentials
+from .cli import CLI
 
 AI_ROOT = Path(__file__).resolve().parent.parent / 'ai'
 
@@ -45,6 +46,8 @@ def read_settings(include_keys=True):
         if not include_keys:
             return dict(data, keys={})
         for profile in data.get('profiles', []):
+            if profile.get('provider') in CLI:
+                continue
             key = credentials.read(profile)
             if not key:
                 previous = next((p for p in legacy.get('profiles', []) if p.get('id') == profile['id']), None)
@@ -67,6 +70,8 @@ def write_settings(data, backup_api_keys=None):
     changed = []
     try:
         for profile in data.get('profiles', []):
+            if profile.get('provider') in CLI:
+                continue
             key = data.get('keys', {}).get(profile['id'], '')
             if not isinstance(key, str):
                 raise ValueError('Invalid API key')

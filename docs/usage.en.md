@@ -8,11 +8,40 @@ Start with a few notes before running a larger batch. Screenshots use example fi
 
 ## 1. Create cards with AI
 
-### Connect an AI service
+### Use Claude Code CLI or Codex CLI
+
+If you already use either CLI, FastCard Maker can use its authentication. The add-on does not save CLI credentials. Selected material, prompts and the included conversation history go to the service and count against its quota. For an API connection, skip to the API instructions below.
+
+1. Install [Claude Code](https://code.claude.com/docs/en/setup) or [Codex CLI](https://developers.openai.com/codex/cli/). In a terminal, sign in with `claude auth login` or `codex login`.
+2. Restart Anki. Open **FastCM → Options → AI settings → New configuration**. Choose **Claude Code CLI** or **Codex CLI** under **Provider preset**. The API address and key fields disappear. Create a separate profile for each CLI you use.
+3. Leave the model blank for the CLI default, or select or enter a model available to your account. Click **OK**. The screenshots show example paths.
+4. Open **AI Batch Note Creator**, select the profile and question-and-answer mode, and set the initial note count to 1. Try “Water boils at 100 °C at standard atmospheric pressure.” Choose **Send to AI**, then **Preview and add notes**. Check the deck and fields, generate the preview and confirm.
+5. The same profile works for filling fields and generating dictionary scripts. For API profiles you can restore recommended parameters in the advanced settings.
+
+![Claude Code CLI settings](https://raw.githubusercontent.com/wiki/jrz0213/FastCardMaker/images/en-claude.png)
+
+![Codex CLI with the default model](https://raw.githubusercontent.com/wiki/jrz0213/FastCardMaker/images/en-codex.png)
+
+**Troubleshooting** · Detection checks for the executable only. Verify authentication with `claude auth status` or `codex login status`. Check model access and quota if requests fail. If detection fails, run `claude --version` or `codex --version` in a terminal, add its directory to PATH, restart Anki and click **Check again**. On Windows, a .cmd wrapper alone is insufficient.
+
+### Choose exactly what TTS reads
+
+Edit the sample text in the TTS test window, run the test, then play the audio. To save audio in a note, select a TTS profile as the field source in **Options**, enter a speech template and run a query.
+
+| Template | Result |
+| --- | --- |
+| Blank | Keep the current field text and append its audio |
+| `{{Example}}{{sound:Example}}` | Show the Example field followed by its audio |
+| `{{sound:"Good morning"}}` | Speak the quoted words without requiring a field |
+| `Listen: {{sound:"Good morning"}}` | Display “Listen” and speak only the quoted words |
+
+Use exact field names. Repeated speech in one field reuses one audio file per run. Cloud TTS sends the spoken text to its provider. Configure TTS separately from the CLI.
+
+### Connect an AI service by API
 
 Open **FastCM → Options → AI settings**:
 
-1. Click **Add profile** and choose a **Provider preset**. Presets are available for OpenAI (ChatGPT), Claude, Gemini, DeepSeek and Qwen. For another compatible service, choose Custom.
+1. Click **New configuration** and choose a **Provider preset**. Presets are available for OpenAI (ChatGPT), Claude, Gemini, DeepSeek and Qwen. For another compatible service, choose Custom.
 2. Give the profile a recognizable name. For Custom services, choose **Interface format**: Chat Completions, Responses or Messages. Standard endpoint paths are detected automatically; special paths use your selected format, which must match the server.
 3. Enter the **API address**, **API key** and **Model**. The address must include the endpoint path, such as `https://api.deepseek.com/responses`. Preset URLs are editable; use a model supported by your service.
 4. Optionally enter shared instructions in **Skill**, such as “Explain clearly and include a concrete example.” Click **OK** to save.

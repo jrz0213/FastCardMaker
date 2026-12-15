@@ -19,6 +19,7 @@ from ..context import config
 from .ai_limits import AIRequestLimiter
 from .ai_support.parameters import parameters_for, endpoint, protocol
 from .ai_support import diagnostics
+from .ai_support import cli
 from .ai_support.retry import retry_delay
 from .ai_support.conversation import ADAPTERS
 from .ai_support.batching import OUTPUT_INSTRUCTIONS, build_prompt, parse_fields
@@ -38,7 +39,7 @@ class AIConnection:
 
 def snapshot_connection(unique, model_id=None):
     profile = profile_for(unique)
-    return AIConnection(deepcopy(profile), session_key(profile['id']) if profile else '',
+    return AIConnection(deepcopy(profile), session_key(profile['id']) if profile and profile.get('provider') not in cli.CLI else '',
                         bool(getattr(config, 'ai_markdown', True)),
                         bool(style_for(config, model_id).get('enabled', False)))
 
@@ -103,6 +104,8 @@ def request_payload(profile, prompt, output_instructions='', history=None):
     skill = profile.get('skill', '').strip()
     if output_instructions:
         skill = '\n\n'.join(filter(None, (skill, output_instructions)))
+    if mode == 'cli':
+        return {'instructions': skill, 'messages': list(history or []) + [{'role': 'user', 'content': prompt}]}
     if mode in ADAPTERS:
         data.update(ADAPTERS[mode](profile, prompt, skill, history))
     elif mode == 'interactions':
@@ -234,6 +237,10 @@ def _request_text(unique, prompt, cancelled=None, output_instructions='', connec
         validate_profile(profile)
     except ValueError as error:
         raise AIError(str(error), code='configuration') from None
+    if profile.get('provider') in cli.CLI:
+        diagnostics.stage('send')
+        payload = request_payload(profile, prompt, output_instructions, history=history)
+        return cli.request(profile, payload, cancelled, _on_delta.get(), _requests_limit)
     key = connection.key if connection is not None else session_key(profile['id'])
     if not key:
         raise AIError(tr('未填写 API Key，请打开 AI 设置。'), code='missing_key')

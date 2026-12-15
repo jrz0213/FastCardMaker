@@ -14,7 +14,7 @@ from aqt.qt import *
 from ..translations import text as tr
 from ..utils.media import profile_token
 from ..service.ai import request_ai_text, request_payload, snapshot_connection, AIError
-from ..service.ai_config import profile_choices, validate_profile
+from ..service.ai_config import CLI, profile_choices, validate_profile
 from ..service.selector_scripts import (collect_samples, build_prompt, parse_rules,
                                         validate_samples, render_script, save_script, INSTRUCTIONS, REQUIREMENTS_LIMIT,
                                         DEFAULT_SAMPLE_WORDS)
@@ -83,7 +83,7 @@ class Generation:
             if self.connection.profile is None:
                 raise AIError(tr('AI 配置已删除，请重新选择。'))
             validate_profile(self.connection.profile)
-            if not self.connection.key:
+            if self.connection.profile.get('provider') not in CLI and not self.connection.key:
                 raise AIError(tr('未填写 API Key，请打开 AI 设置。'))
             if not any(self.attachments.values()) and not self.message:
                 raise ValueError(tr('请至少勾选一种发送内容。'))

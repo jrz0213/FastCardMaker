@@ -8,7 +8,36 @@ FastCard Maker 可以用 AI 为笔记补充解释、例子和对比表格，也�
 
 ## 一、使用 AI 制卡
 
-### 1. 添加 AI 配置
+### 使用 Claude Code CLI 或 Codex CLI
+
+已在电脑上使用其中一个工具时，可以沿用其登录状态。插件不会保存 CLI 的登录凭证。所选材料、提示词和本次使用的对话上下文会发送给相应服务，并消耗其额度。只想使用 API 时，可直接看下一节。
+
+1. 任选一种工具，按 [Claude Code 安装指南](https://code.claude.com/docs/en/setup) 或 [Codex CLI 安装指南](https://developers.openai.com/codex/cli/) 安装。在终端运行 `claude auth login` 或 `codex login`，完成对应工具的登录。
+2. 重启 Anki，打开 **FastCM → 选项 → AI 设置 → 新增配置**，在 **服务预设** 选择 **Claude Code CLI** 或 **Codex CLI**。这两项隐藏 API 地址和密钥输入框。要同时使用两种工具，请分别新增配置。
+3. 看到“已找到”说明插件能找到程序。模型可留空，也可选择或输入账号支持的模型名。点击 **确定**。截图中的程序路径是示例。
+4. 在 **AI 批量制卡** 选择这份配置、**问答**和 1 条初始笔记，输入“水在标准大气压下的沸点是 100 °C”，点击 **发给 AI**。核对答案后点击 **预览并添加笔记**，选好牌组和字段，再生成预览并确认添加。
+5. 也可以在字段的内容来源或词典脚本生成窗口选择这份配置。使用普通 API 时可在 **更多配置** 中恢复推荐参数。
+
+![Claude Code CLI 的模型与登录提示](https://raw.githubusercontent.com/wiki/jrz0213/FastCardMaker/images/zh-CN-claude.png)
+
+![Codex CLI 使用默认模型](https://raw.githubusercontent.com/wiki/jrz0213/FastCardMaker/images/zh-CN-codex.png)
+
+**常见问题**　“已找到”只表示检测到程序。若请求失败，在终端运行 `claude auth status` 或 `codex login status`，再检查模型权限与额度。若找不到程序，确认终端能运行 `claude --version` 或 `codex --version`，将程序目录加入 PATH，重启 Anki 后点 **重新检测**。Windows 需要可执行文件，只有 .cmd 包装脚本时无法识别。
+
+### 让 TTS 朗读自己填写的内容
+
+在 **TTS 配置 → 测试语音合成** 中改写测试文字，点 **运行测试**，再点 **播放音频**。要保存到笔记，请在 **选项** 中把目标字段的内容来源设为 TTS 配置，填写语音模板并执行查询。
+
+| 语音模板 | 写入效果 |
+| --- | --- |
+| 留空 | 保留当前字段文字，在后面添加朗读音频 |
+| `{{例句}}{{sound:例句}}` | 先显示例句，再播放该字段的朗读 |
+| `{{sound:"Good morning"}}` | 只生成指定文字的音频，无需建立同名字段 |
+| `跟读：{{sound:"Good morning"}}` | 显示“跟读：”，只朗读引号中的内容 |
+
+同一字段的一次合成里，相同文字只合成一次。模板中的每个音频标记仍会保留。字段名必须与笔记匹配，空字段不会生成语音。云端 TTS 会收到朗读内容。CLI 制卡与 TTS 是两项独立配置。
+
+### 1. 使用 API 添加 AI 配置
 
 打开 **FastCM → 选项 → AI 设置**：
 

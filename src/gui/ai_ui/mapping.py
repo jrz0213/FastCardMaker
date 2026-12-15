@@ -141,7 +141,8 @@ def prompt_controls(combo, field_combo, saved_prompt, parent, field_name):
         editor.default_template = '{{%s}}{{sound:%s}}' % (field_name, field_name) if tts else ''
         editor.editor.setPlaceholderText(editor.default_template if tts else
                                          tr('填写提示词，例如：解释 {{单词}} 在 {{例句}} 中的含义'))
-        editor.setToolTip(tr('留空时保留当前字段的文字，并在后面添加该字段的音频。') if tts else
+        editor.setToolTip(tr('留空时保留当前字段的文字，并在后面添加该字段的音频。') + '\n' +
+                          tr('朗读字段用 {{sound:例句}}，朗读固定文字用 {{sound:"Hello"}}。') if tts else
                           tr('点击展开编辑；使用 {{字段名}} 引用普通字段，不能引用 AI 输出字段。'))
         editor.update_preview()
         editor.setEnabled(field_combo.isEnabled())

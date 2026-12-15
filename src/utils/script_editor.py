@@ -14,7 +14,7 @@ def open_script(path):
     elif sys.platform == 'darwin':
         command = ['open', '-e', str(path)]
     else:
-        editor = next((found for name in ('gedit', 'kate', 'xed', 'mousepad', 'leafpad', 'code')
+        editor = next((found for name in ('gnome-text-editor', 'gedit', 'kate', 'xed', 'mousepad', 'leafpad', 'code')
                        if (found := shutil.which(name))), None)
         if not editor:
             raise OSError('No graphical text editor is available')
